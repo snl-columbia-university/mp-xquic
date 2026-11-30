@@ -595,3 +595,20 @@ target_link_libraries(
     -lstdc++
     -lm
 )
+
+add_executable(
+    udp_relay
+    "api/apps/udp_relay.c"
+)
+
+target_link_libraries(
+    udp_relay
+    PRIVATE
+    quic_api
+    xquic-static
+    ${SSL_LIB_PATH}
+    ${LIBEVENT_LIB}
+    -lpthread
+    -lstdc++
+    -lm
+)

@@ -2038,6 +2038,7 @@ xqc_conn_schedule_packets(xqc_connection_t *conn,  xqc_list_head_t *head,
 
     now = xqc_monotonic_timestamp();
     reset_rpr_timer = 0;
+    uint8_t dgram_prio_blocked = 0;
 
     xqc_list_for_each_safe(pos, next, head) {
         packet_out = xqc_list_entry(pos, xqc_packet_out_t, po_list);
@@ -2052,6 +2053,11 @@ xqc_conn_schedule_packets(xqc_connection_t *conn,  xqc_list_head_t *head,
 
         /* 2. schedule packet multipath */
         } else {
+            if ((packet_out->po_frame_types & XQC_FRAME_BIT_DATAGRAM)
+                && (dgram_prio_blocked & (1 << (packet_out->po_dgram_id & 0x1))))
+            {
+                continue;
+            }
             path = conn->scheduler_callback->
                    xqc_scheduler_get_path(conn->scheduler, 
                                           conn, packet_out, 
@@ -2066,6 +2072,10 @@ xqc_conn_schedule_packets(xqc_connection_t *conn,  xqc_list_head_t *head,
                 }
                 if (xqc_timer_is_set(&conn->conn_timer_manager, XQC_TIMER_QUEUE_FIN)) {
                     reset_rpr_timer = 1;
+                }
+                if (packet_out->po_frame_types & XQC_FRAME_BIT_DATAGRAM) {
+                    dgram_prio_blocked |= (uint8_t)(1 << (packet_out->po_dgram_id & 0x1));
+                    continue;
                 }
                 break;
             }

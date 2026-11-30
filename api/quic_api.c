@@ -60,6 +60,19 @@ int is_connected(quic_endpoint_t *ep) {
     return ep ? ep->connected : 0;
 }
 
+int quic_path_stats(quic_endpoint_t *ep, uint64_t path_id, uint64_t *srtt_us, uint64_t *pkts_sent) {
+    if (!ep || !ep->engine || !ep->connected) return -1;
+    xqc_conn_stats_t st = xqc_conn_get_stats(ep->engine, &ep->cid);
+    for (int i = 0; i < XQC_MAX_PATHS_COUNT; i++) {
+        if (st.paths_info[i].path_id == path_id) {
+            if (srtt_us) *srtt_us = (path_id == 0) ? st.srtt : st.paths_info[i].path_srtt;
+            if (pkts_sent) *pkts_sent = st.paths_info[i].path_pkt_send_count;
+            return 0;
+        }
+    }
+    return -1;
+}
+
 static xqc_usec_t get_timestamp(void) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -712,6 +725,7 @@ quic_endpoint_t *quic_client_start(const quic_client_config_t *config) {
     xqc_conn_ssl_config_t conn_ssl_config = {0};
 
     ep->path_idx = 0;
+    conn_settings.pacing_on = getenv("APP_PACING") && atoi(getenv("APP_PACING")) ? 1 : 0;
     quic_fec_init(ep, &config->fec, &conn_settings);
     ep->ep_conn_settings = conn_settings;
     ep->ep_ssl_config = conn_ssl_config;
@@ -819,6 +833,7 @@ quic_endpoint_t *quic_server_start(const quic_server_config_t *config) {
     if (!ep->engine) { free(ep); return NULL; }
 
     //xqc_engine_set_log_level(ep->engine, XQC_LOG_DEBUG);
+    conn_settings.pacing_on = getenv("APP_PACING") && atoi(getenv("APP_PACING")) ? 1 : 0;
     quic_fec_init(ep, &config->fec, &conn_settings);
     xqc_server_set_conn_settings(ep->engine, &conn_settings);
 
