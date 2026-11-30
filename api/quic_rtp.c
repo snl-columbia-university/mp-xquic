@@ -26,6 +26,21 @@
 #define RTP_SSRC_BASE 0x51554900u   
 #define RTP_MAX_HDR 64
 
+static unsigned rtp_pdu_set_id = 1;
+static unsigned rtp_psi_by_parity[2] = { 0, 0 };
+
+static unsigned rtp_env_uint(const char *name, unsigned lo, unsigned hi, unsigned def) {
+    const char *v = getenv(name);
+    if (!v || !*v) return def;
+    char *end;
+    long n = strtol(v, &end, 10);
+    if (*end != '\0' || n < (long)lo || n > (long)hi) {
+        fprintf(stderr, "[rtp] ignoring %s=%s (want %u-%u)\n", name, v, lo, hi);
+        return def;
+    }
+    return (unsigned)n;
+}
+
 static size_t write_rtp_header(quic_endpoint_t *ep, unsigned path_idx, size_t size, unsigned char *out) {
     /* PDU Set marking extension (TS 26.522 cl. 4.2.2, RFC 8285 one-byte form):
        0xBEDE | length(words) | ID=1,len | E R R D PSI(4) | PSSN(10) PSN(6)
@@ -58,9 +73,9 @@ static size_t write_rtp_header(quic_endpoint_t *ep, unsigned path_idx, size_t si
         x[2] = ext_words >> 8; x[3] = ext_words & 0xff;
     }
     if (ext_data) {
-        e[0] = (1 << 4) | (unsigned char)(ext_data - 1);        /* ID=1, len-1 */
+        e[0] = (unsigned char)((rtp_pdu_set_id << 4) | (ext_data - 1));
         uint16_t pssn = ep->rtp_pssn[path_idx % MAX_PATHS]++ & 0x3FF;
-        uint8_t psi = 0, psn = 0;
+        uint8_t psi = (uint8_t)rtp_psi_by_parity[path_idx & 1], psn = 0;
         e[1] = (1 << 7) | (0 << 4) | (psi & 0x0F);              /* E=1, R=00, D=0, PSI */
         e[2] = pssn >> 2;
         e[3] = (unsigned char)(((pssn & 0x3) << 6) | (psn & 0x3F));
@@ -131,6 +146,13 @@ void quic_rtp_init(quic_endpoint_t *ep, int encap, int pdu_set, int tag) {
     }
     ep->rtp_encap = encap || pdu_set || tag;
     ep->rtp_pdu_set = pdu_set;
+    rtp_pdu_set_id = rtp_env_uint("APP_PDU_SET_ID", 1, 14, 1);
+    rtp_psi_by_parity[0] = rtp_env_uint("APP_PSI_EVEN", 0, 15, 0);
+    rtp_psi_by_parity[1] = rtp_env_uint("APP_PSI_ODD", 0, 15, 0);
+    if (rtp_pdu_set_id == 2 && tag) {
+        fprintf(stderr, "[rtp] APP_PDU_SET_ID=2 collides with the rtp_tag element, using 1\n");
+        rtp_pdu_set_id = 1;
+    }
 }
 
 void quic_rtp_stop(quic_endpoint_t *ep) {

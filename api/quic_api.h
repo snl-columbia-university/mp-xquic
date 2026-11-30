@@ -221,6 +221,8 @@ void quic_endpoint_step(quic_endpoint_t *ep);
  */
 int is_connected(quic_endpoint_t *ep);
 
+int quic_path_stats(quic_endpoint_t *ep, uint64_t path_id, uint64_t *srtt_us, uint64_t *pkts_sent);
+
 #ifdef __cplusplus
 }
 #endif
