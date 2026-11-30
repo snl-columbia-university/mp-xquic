@@ -8,6 +8,7 @@
 #   ABI               arm64-v8a (default) or x86_64 (Android emulator).
 #   API               Android API level. Default 32 (Quest / Horizon OS).
 #   JOBS              Parallel build jobs. Default: nproc.
+#   LOG_LEVEL         quic_api ACTIVE_LOG_LEVEL: 0=DEBUG 1=INFO 2=WARN 3=ERROR 4=OFF (default).
 #
 # Output: build-android/$ABI/out/{include,lib}. Link an application with the
 # NDK's clang++ (BoringSSL needs the C++ runtime):
@@ -99,7 +100,8 @@ cmake -S "$ROOT" -B "$B/xquic" "${COMMON[@]}" \
     -DXQC_ENABLE_EVENT_LOG=1 \
     -DXQC_ENABLE_TESTING=0 \
     -DGCOV=off \
-    -DXQC_BUILD_APPS=OFF
+    -DXQC_BUILD_APPS=OFF \
+    -DCMAKE_C_FLAGS="-DACTIVE_LOG_LEVEL=${LOG_LEVEL:-4}"
 cmake --build "$B/xquic" --target quic_api -j "$JOBS"
 
 # Configuring writes include/xquic/xqc_configure.h into the source tree; it is tracked.
