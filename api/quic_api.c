@@ -781,6 +781,15 @@ static void watch_event_cb(int fd, short what, void *arg) {
     w->cb(fd, w->user_data);    /* may unwatch w: nothing after this line */
 }
 
+/* QUIC_LOG_PACKETS in the environment: print one line per packet received. Each
+   path has its own pair of addresses, so the lines show which paths carry
+   traffic. Read once; meant for debugging, it is a line per packet. */
+static int log_packets(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("QUIC_LOG_PACKETS") != NULL;
+    return on;
+}
+
 // QUIC packet read callback
 #define RECV_BATCH_MAX 64
 
@@ -839,6 +848,15 @@ static void packet_read_cb(int fd, short what, void *arg) {
                     ep->mode == QUIC_MODE_CLIENT ? "client" : "server", n,
                     src_ip, ntohs(peer_addr.sin_port),
                     dst_ip, ntohs(local_addr.sin_port), hdr_dst_ip);
+        }
+
+        if (log_packets()) {
+            char src_ip[INET_ADDRSTRLEN], dst_ip[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, &peer_addr.sin_addr, src_ip, sizeof(src_ip));
+            inet_ntop(AF_INET, &hdr_dst, dst_ip, sizeof(dst_ip));
+            quic_log(QUIC_LOG_INFO, "[%s-quic] packet from %s:%d to %s:%d, %zd bytes\n",
+                     ep->mode == QUIC_MODE_CLIENT ? "client" : "server",
+                     src_ip, ntohs(peer_addr.sin_port), dst_ip, ntohs(local_addr.sin_port), n);
         }
 
         unsigned char *pkt = buf;
