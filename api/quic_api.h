@@ -15,7 +15,9 @@ extern "C" {
 /*
  * Threading: xquic has no internal locking, so every call below that takes an
  * endpoint or a connection must be made on the thread that started the
- * endpoint. Callbacks run on that thread too, from inside quic_endpoint_step().
+ * endpoint. Callbacks run on that thread too, from inside quic_endpoint_step()
+ * or quic_endpoint_wait(). To hand it work from another thread, write to a pipe
+ * it watches with quic_endpoint_watch_fd().
  */
 
 #define CONNECTION_TIMEOUT 10000
@@ -31,6 +33,9 @@ typedef struct quic_endpoint quic_endpoint_t;
 /* One accepted connection of a multi-connection server (see quic_server_config_t). */
 typedef struct quic_conn quic_conn_t;
 
+/* An extra file descriptor watched by an endpoint's loop. */
+typedef struct quic_watch quic_watch_t;
+
 /* Callback function to deliver received payload data to the application */
 typedef void (*quic_recv_cb)(const uint8_t *data, size_t len, void *user_data);
 
@@ -44,11 +49,21 @@ typedef void (*quic_conn_close_cb)(quic_conn_t *conn, void *user_data);
 typedef void (*quic_conn_recv_cb)(quic_conn_t *conn, const uint8_t *data, size_t len,
                                   void *user_data);
 
+/* Called on the endpoint's thread when a watched descriptor is readable. */
+typedef void (*quic_fd_cb)(int fd, void *user_data);
+
 typedef enum {
     QUIC_MODE_CLIENT,
     QUIC_MODE_SERVER,
     QUIC_MODE_CONN      /* tags a quic_conn_t; never an endpoint's mode */
 } quic_mode_t;
+
+typedef enum {
+    QUIC_EP_CONNECTING, /* client: handshake in progress; server: no peer yet */
+    QUIC_EP_CONNECTED,
+    QUIC_EP_CLOSED      /* client: the connection ended or every peer address
+                           failed; stop this endpoint and start a new one */
+} quic_ep_state_t;
 
 /* One (local address, peer address) pair a client keeps a path on. */
 typedef struct {
@@ -116,6 +131,11 @@ struct quic_endpoint {
 
     /* lifecycle */
     int stopping;               /* inside quic_endpoint_stop */
+    int in_loop;                /* inside quic_endpoint_step / quic_endpoint_wait */
+    int closed;                 /* client: see QUIC_EP_CLOSED */
+    int close_err;              /* xquic errno of the connection that closed */
+    struct event *wait_ev;
+    quic_watch_t *watches;
 
     /* multi-connection server */
     int multi;
@@ -258,14 +278,14 @@ typedef struct {
 
 /**
  * Start a QUIC client. The calling thread owns the endpoint from then on and must
- * drive it with quic_endpoint_step(). Returns NULL on a
+ * drive it with quic_endpoint_wait() or quic_endpoint_step(). Returns NULL on a
  * bad configuration or a failed setup; nothing is left open in that case.
  */
 quic_endpoint_t *quic_client_start(const quic_client_config_t *config);
 
 /**
  * Start a QUIC server. The calling thread owns the endpoint from then on and must
- * drive it with quic_endpoint_step().
+ * drive it with quic_endpoint_wait() or quic_endpoint_step().
  */
 quic_endpoint_t *quic_server_start(const quic_server_config_t *config);
 
@@ -294,7 +314,7 @@ int quic_send_msg(quic_endpoint_t *ep, struct iovec *iov, size_t iov_size);
 
 /**
  * Stop the endpoint and free everything it owns. Not from inside a callback: set
- * a flag there and stop after quic_endpoint_step() returns.
+ * a flag there and stop after quic_endpoint_wait() / quic_endpoint_step() returns.
  * A multi-connection server gets conn_close_cb for every open connection first.
  */
 void quic_endpoint_stop(quic_endpoint_t *ep);
@@ -305,9 +325,42 @@ void quic_endpoint_stop(quic_endpoint_t *ep);
 void quic_endpoint_step(quic_endpoint_t *ep);
 
 /**
+ * Block until the endpoint has handled at least one event (a packet, a timer or a
+ * watched descriptor) or timeout_ms has passed, then return. timeout_ms < 0 waits
+ * without a limit, although the path probe timer still returns it within 100 ms.
+ * Use this instead of polling quic_endpoint_step(). Returns 0, or -1 if refused.
+ */
+int quic_endpoint_wait(quic_endpoint_t *ep, int timeout_ms);
+
+/**
+ * Have the endpoint's loop call cb on its own thread whenever fd is readable.
+ * The endpoint does not own fd. A watch ends with quic_endpoint_unwatch() (allowed
+ * from inside cb) or when the endpoint stops. Returns NULL on failure.
+ */
+quic_watch_t *quic_endpoint_watch_fd(quic_endpoint_t *ep, int fd, quic_fd_cb cb,
+                                     void *user_data);
+void quic_endpoint_unwatch(quic_endpoint_t *ep, quic_watch_t *watch);
+
+/**
  * 1 once the handshake has completed, 0 before that and after a close.
  */
 int is_connected(quic_endpoint_t *ep);
+
+/**
+ * Where the endpoint is in its life; tells "still trying" from "gave up", which
+ * is_connected() cannot.
+ */
+quic_ep_state_t quic_endpoint_state(const quic_endpoint_t *ep);
+
+/**
+ * The xquic errno of the client connection that closed last (0 if none).
+ */
+int quic_endpoint_last_error(const quic_endpoint_t *ep);
+
+/**
+ * Client: how many paths this connection has created, the first included.
+ */
+int quic_endpoint_num_paths(const quic_endpoint_t *ep);
 
 #ifdef __cplusplus
 }

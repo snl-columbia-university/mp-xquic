@@ -33,6 +33,14 @@ typedef union {
     char buf[CMSG_SPACE(sizeof(struct in_pktinfo))];
 } cmsg_pktinfo_t;
 
+struct quic_watch {
+    quic_endpoint_t *ep;
+    quic_fd_cb cb;
+    void *user_data;
+    struct event *ev;
+    quic_watch_t *prev, *next;
+};
+
 void quic_log(quic_log_level_t level, const char *fmt, ...) {
     const char *level_strs[] = { "DEBUG", "INFO", "WARN", "ERROR" };
     struct timeval tv;
@@ -54,13 +62,45 @@ void quic_log(quic_log_level_t level, const char *fmt, ...) {
 }
 
 void quic_endpoint_step(quic_endpoint_t *ep) {
-    if (ep && ep->eb) {
-        event_base_loop(ep->eb, EVLOOP_NONBLOCK);
+    if (!ep || !ep->eb || ep->in_loop) return;
+    ep->in_loop = 1;
+    event_base_loop(ep->eb, EVLOOP_NONBLOCK);
+    ep->in_loop = 0;
+}
+
+int quic_endpoint_wait(quic_endpoint_t *ep, int timeout_ms) {
+    if (!ep || !ep->eb || ep->in_loop) return -1;
+
+    /* One reusable timer bounds the wait. event_base_loopexit would allocate a
+       one-shot event per call and leave it armed to cut a later wait short. */
+    if (timeout_ms >= 0) {
+        struct timeval tv = { timeout_ms / 1000, (timeout_ms % 1000) * 1000 };
+        event_add(ep->wait_ev, &tv);
     }
+    ep->in_loop = 1;
+    event_base_loop(ep->eb, EVLOOP_ONCE);
+    ep->in_loop = 0;
+    if (timeout_ms >= 0) {
+        event_del(ep->wait_ev);
+    }
+    return 0;
 }
 
 int is_connected(quic_endpoint_t *ep) {
     return ep ? ep->connected : 0;
+}
+
+quic_ep_state_t quic_endpoint_state(const quic_endpoint_t *ep) {
+    if (!ep || ep->closed) return QUIC_EP_CLOSED;
+    return ep->connected ? QUIC_EP_CONNECTED : QUIC_EP_CONNECTING;
+}
+
+int quic_endpoint_last_error(const quic_endpoint_t *ep) {
+    return ep ? ep->close_err : 0;
+}
+
+int quic_endpoint_num_paths(const quic_endpoint_t *ep) {
+    return ep ? ep->num_paths : 0;
 }
 
 static xqc_usec_t get_timestamp(void) {
@@ -593,6 +633,11 @@ static int conn_close_notify(xqc_connection_t *conn, const xqc_cid_t *cid, void 
     ep->conn = NULL;
     ep->stream = NULL;
     ep->connected = 0;
+    if (ep->mode == QUIC_MODE_CLIENT) {
+        /* terminal: the caller starts a new endpoint to try again */
+        ep->close_err = xqc_conn_get_errno(conn);
+        ep->closed = 1;
+    }
     return 0;
 }
 static void conn_handshake_finished(xqc_connection_t *conn, void *user_data, void *proto_data) {
@@ -727,6 +772,15 @@ static void path_probe_cb(int fd, short what, void *arg) {
     xqc_conn_send_ping(ep->engine, &ep->cid, NULL);
 }
 
+static void wait_timer_cb(int fd, short what, void *arg) {
+    /* only there to end quic_endpoint_wait */
+}
+
+static void watch_event_cb(int fd, short what, void *arg) {
+    quic_watch_t *w = (quic_watch_t *)arg;
+    w->cb(fd, w->user_data);    /* may unwatch w: nothing after this line */
+}
+
 // QUIC packet read callback
 #define RECV_BATCH_MAX 64
 
@@ -809,7 +863,8 @@ static int init_quic_socket_and_events(quic_endpoint_t *ep, uint16_t port) {
     ep->quic_ev = event_new(ep->eb, ep->quic_fd, EV_READ | EV_PERSIST, packet_read_cb, ep);
     ep->timer_ev = event_new(ep->eb, -1, 0, engine_timer_cb, ep);
     ep->probe_ev = event_new(ep->eb, -1, EV_PERSIST, path_probe_cb, ep);
-    if (!ep->quic_ev || !ep->timer_ev || !ep->probe_ev) return -1;
+    ep->wait_ev = event_new(ep->eb, -1, 0, wait_timer_cb, ep);
+    if (!ep->quic_ev || !ep->timer_ev || !ep->probe_ev || !ep->wait_ev) return -1;
 
     event_add(ep->quic_ev, NULL);
 
@@ -861,7 +916,7 @@ static void endpoint_destroy(quic_endpoint_t *ep) {
     }
 
     /* Destroys every connection still open; a multi-connection server gets
-       conn_close_cb for each while the loop still exists. */
+       conn_close_cb for each while the loop and its watches still exist. */
     if (ep->engine) {
         xqc_engine_destroy(ep->engine);
         ep->engine = NULL;
@@ -871,6 +926,13 @@ static void endpoint_destroy(quic_endpoint_t *ep) {
     if (ep->qlog_file) {
         fclose(ep->qlog_file);
         ep->qlog_file = NULL;
+    }
+
+    while (ep->watches) {
+        quic_watch_t *w = ep->watches;
+        ep->watches = w->next;
+        if (w->ev) event_free(w->ev);
+        free(w);
     }
 
     for (int i = 0; i < MAX_PATHS; i++) {
@@ -884,6 +946,7 @@ static void endpoint_destroy(quic_endpoint_t *ep) {
     if (ep->quic_ev) event_free(ep->quic_ev);
     if (ep->timer_ev) event_free(ep->timer_ev);
     if (ep->probe_ev) event_free(ep->probe_ev);
+    if (ep->wait_ev) event_free(ep->wait_ev);
 
     if (ep->quic_fd >= 0) {
         close(ep->quic_fd);
@@ -1226,6 +1289,38 @@ int quic_send(quic_endpoint_t *ep, const uint8_t *data, size_t len) {
     return -1;
 }
 
+quic_watch_t *quic_endpoint_watch_fd(quic_endpoint_t *ep, int fd, quic_fd_cb cb, void *user_data) {
+    if (!ep || !ep->eb || fd < 0 || !cb) return NULL;
+
+    quic_watch_t *w = calloc(1, sizeof(*w));
+    if (!w) return NULL;
+    w->ep = ep;
+    w->cb = cb;
+    w->user_data = user_data;
+    w->ev = event_new(ep->eb, fd, EV_READ | EV_PERSIST, watch_event_cb, w);
+    if (!w->ev || event_add(w->ev, NULL) < 0) {
+        if (w->ev) event_free(w->ev);
+        free(w);
+        return NULL;
+    }
+
+    w->next = ep->watches;
+    if (ep->watches) ep->watches->prev = w;
+    ep->watches = w;
+    return w;
+}
+
+void quic_endpoint_unwatch(quic_endpoint_t *ep, quic_watch_t *w) {
+    if (!ep || !w || w->ep != ep) return;
+
+    if (w->prev) w->prev->next = w->next;
+    else ep->watches = w->next;
+    if (w->next) w->next->prev = w->prev;
+
+    event_free(w->ev);  /* libevent allows this from inside the event's callback */
+    free(w);
+}
+
 int quic_send_msg(quic_endpoint_t *ep, struct iovec *iov, size_t iov_size) {
     if (!ep || !ep->conn || !iov || iov_size == 0) return -1;
 
@@ -1279,6 +1374,14 @@ int quic_send_msg(quic_endpoint_t *ep, struct iovec *iov, size_t iov_size) {
 
 void quic_endpoint_stop(quic_endpoint_t *ep) {
     if (!ep) return;
+
+    if (ep->in_loop) {
+        /* Freeing the event base under its own running loop is a use after
+           free. The caller sets a flag in its callback and stops afterwards. */
+        quic_log(QUIC_LOG_ERROR,
+                 "[quic] quic_endpoint_stop called from inside a callback; ignored\n");
+        return;
+    }
 
     endpoint_destroy(ep);
 }
