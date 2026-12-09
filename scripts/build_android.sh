@@ -39,6 +39,19 @@ DEPS="$ROOT/build-android/_deps"
 OUT="$B/out"
 mkdir -p "$B" "$DEPS"
 
+# CMake refuses a build directory that was configured from another checkout path.
+reset_if_moved() {
+    local dir="$1" cache="$1/CMakeCache.txt"
+    [ -f "$cache" ] || return 0
+    if ! grep -qx "CMAKE_CACHEFILE_DIR:INTERNAL=$dir" "$cache"; then
+        echo "== $dir was configured at another path; rebuilding it"
+        rm -rf "$dir"
+    fi
+}
+reset_if_moved "$B/boringssl"
+reset_if_moved "$B/libevent"
+reset_if_moved "$B/xquic"
+
 COMMON=(
     -G "Unix Makefiles"
     -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN"
@@ -110,6 +123,9 @@ fi
 cp "$B/xquic/libquic_api.a" "$B/xquic/libxquic-static.a" "$SSL_A" "$CRYPTO_A" "$EVENT_A" "$OUT/lib/"
 cp "$ROOT"/api/quic_api.h "$ROOT"/api/quic_rtp.h "$ROOT"/api/quic_fec.h "$OUT/include/"
 cp -r "$ROOT/include/xquic" "$OUT/include/"
+
+# What this SDK was built from, for builds that stamp it into their binaries.
+git -C "$ROOT" describe --always --dirty --abbrev=12 > "$OUT/COMMIT" 2>/dev/null || echo unknown > "$OUT/COMMIT"
 
 echo "== done: $OUT"
 ls -l "$OUT/lib"

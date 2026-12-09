@@ -6,3 +6,4 @@ third_party/
 .agents/
 cmake-build-debug/
 build-android/
+build-linux/
