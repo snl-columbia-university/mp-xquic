@@ -3,6 +3,7 @@
 #include "quic_api.h"
 #include "quic_rtp.h"
 #include "quic_fec.h"
+#include "quic_conn.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -141,29 +142,72 @@ static void qlog_event_write(qlog_event_importance_t imp, const void *buf,
     }
 }
 
-// QUIC socket helper
-static inline void resolve_path_addrs(quic_endpoint_t *ep, uint64_t path_id, 
-                                      const struct sockaddr *_peer_addr, socklen_t _peer_addrlen,
-                                      struct sockaddr_in **peer_addr, struct sockaddr_in **local_addr, 
-                                      socklen_t *namelen) 
+/*
+ * QUIC socket helper: for a packet on path_id, where it goes, which source
+ * address it leaves from, and (the return value) which socket sends it.
+ */
+static inline int resolve_path_addrs(void *user_data, uint64_t path_id,
+                                     const struct sockaddr *_peer_addr, socklen_t _peer_addrlen,
+                                     struct sockaddr_in **peer_addr, struct in_addr *local_ip,
+                                     socklen_t *namelen)
 {
+    quic_endpoint_t *ep = quic_conn_ep(user_data);
+    int fd = ep->quic_fd;
+
+    local_ip->s_addr = htonl(INADDR_ANY);
+
     if (ep->mode == QUIC_MODE_CLIENT) {
-        *peer_addr = &ep->peer_addrs[(path_id + ep->path_idx) % ep->num_peer_addrs];
-        *local_addr = &ep->local_addrs[(path_id / ep->num_peer_addrs) % ep->num_local_addrs];
+        /* A path's first packet can be written before xqc_conn_create_path has
+           returned its id: creating_slot covers that window. */
+        int slot = path_id < MAX_PATHS ? ep->slot_of_path[path_id] : -1;
+        if (slot < 0) slot = ep->creating_slot;
+
+        if (slot >= 0) {
+            quic_path_slot_t *s = &ep->slots[slot];
+            *peer_addr = &ep->peer_addrs[s->peer_idx];
+            *local_ip = ep->local_addrs[s->local_idx].sin_addr;
+            if (s->fd >= 0) fd = s->fd;
+        } else {
+            *peer_addr = &ep->peer_addrs[(path_id + ep->path_idx) % ep->num_peer_addrs];
+            *local_ip = ep->local_addrs[(path_id / ep->num_peer_addrs)
+                                        % ep->num_local_addrs].sin_addr;
+        }
         *namelen = sizeof(struct sockaddr_in);
+
     } else {
         *peer_addr = (struct sockaddr_in *)_peer_addr;
-        *local_addr = &ep->local_addrs[path_id % ep->num_local_addrs];
         *namelen = _peer_addrlen;
+
+        if (!ep->multi && ep->num_local_addrs > 0) {
+            /* single-connection server with a configured list: path i replies
+               from local_ips[i], which must mirror the client's peer order */
+            *local_ip = ep->local_addrs[path_id % ep->num_local_addrs].sin_addr;
+        } else {
+            /* reply from the address this path's packets arrive on, which xquic
+               recorded from the IP_PKTINFO we passed with them */
+            xqc_connection_t *conn = quic_conn_xqc(user_data);
+            struct sockaddr_storage la;
+            socklen_t la_len = 0;
+
+            if (conn
+                && xqc_path_get_local_addr(conn, path_id, (struct sockaddr *)&la,
+                                           sizeof(la), &la_len) == XQC_OK
+                && la.ss_family == AF_INET)
+            {
+                *local_ip = ((struct sockaddr_in *)&la)->sin_addr;
+            }
+        }
     }
+
+    return fd;
 }
 
 // QUIC socket callbacks
 static ssize_t write_socket(const unsigned char *buf, size_t size,
                             const struct sockaddr *peer_addr, socklen_t peer_addrlen,
-                            void *user_data) 
+                            void *user_data)
 {
-    quic_endpoint_t *ep = (quic_endpoint_t *)user_data;
+    quic_endpoint_t *ep = quic_conn_ep(user_data);
     if (!ep || ep->quic_fd < 0) return XQC_SOCKET_ERROR;
 
     ssize_t res = ep->rtp_encap ? quic_rtp_sendto(ep, 0, buf, size, peer_addr, peer_addrlen)
@@ -176,13 +220,15 @@ static ssize_t write_socket(const unsigned char *buf, size_t size,
 static ssize_t write_socket_ex(uint64_t path_id, const unsigned char *buf, size_t size,
                                const struct sockaddr *_peer_addr, socklen_t _peer_addrlen,
                                void *user_data) 
-{ 
-    quic_endpoint_t *ep = (quic_endpoint_t *)user_data;
+{
+    quic_endpoint_t *ep = quic_conn_ep(user_data);
     if (!ep || ep->quic_fd < 0) return XQC_SOCKET_ERROR;
 
-    struct sockaddr_in *peer_addr, *local_addr;
+    struct sockaddr_in *peer_addr;
+    struct in_addr local_ip;
     socklen_t namelen;
-    resolve_path_addrs(ep, path_id, _peer_addr, _peer_addrlen, &peer_addr, &local_addr, &namelen);
+    int fd = resolve_path_addrs(user_data, path_id, _peer_addr, _peer_addrlen,
+                                &peer_addr, &local_ip, &namelen);
 
     struct iovec iov = { (void *)buf, size };
     cmsg_pktinfo_t cbuf = {0};
@@ -200,12 +246,12 @@ static ssize_t write_socket_ex(uint64_t path_id, const unsigned char *buf, size_
     cmsg->cmsg_level = IPPROTO_IP;
     cmsg->cmsg_type  = IP_PKTINFO;
     cmsg->cmsg_len   = CMSG_LEN(sizeof(struct in_pktinfo));
-    ((struct in_pktinfo *)CMSG_DATA(cmsg))->ipi_spec_dst = local_addr->sin_addr;
+    ((struct in_pktinfo *)CMSG_DATA(cmsg))->ipi_spec_dst = local_ip;
     LOG_DEBUG("[%s-quic] write_socket_ex: calling write_socket for path_id %lu\n",
             ep->mode == QUIC_MODE_SERVER ? "server" : "client",
             (unsigned long)path_id);
     ssize_t res = ep->rtp_encap ? quic_rtp_sendmsg(ep, (unsigned)path_id, &msg)
-                                : sendmsg(ep->quic_fd, &msg, 0);
+                                : sendmsg(fd, &msg, 0);
     if (res < 0) {
         return (errno == EAGAIN || errno == EWOULDBLOCK) ? XQC_SOCKET_EAGAIN : XQC_SOCKET_ERROR;
     }
@@ -215,9 +261,9 @@ static ssize_t write_socket_ex(uint64_t path_id, const unsigned char *buf, size_
 // QUIC mmsg callbacks
 static ssize_t write_mmsg(const struct iovec *msg_iov, unsigned int vlen,
                           const struct sockaddr *peer_addr, socklen_t peer_addrlen,
-                          void *user_data) 
+                          void *user_data)
 {
-    quic_endpoint_t *ep = (quic_endpoint_t *)user_data;
+    quic_endpoint_t *ep = quic_conn_ep(user_data);
     if (!ep || ep->quic_fd < 0 || vlen == 0 || !msg_iov) {
         return XQC_SOCKET_ERROR;
     }
@@ -242,16 +288,18 @@ static ssize_t write_mmsg(const struct iovec *msg_iov, unsigned int vlen,
 static ssize_t write_mmsg_ex(uint64_t path_id,
                              const struct iovec *msg_iov, unsigned int vlen,
                              const struct sockaddr *_peer_addr, socklen_t _peer_addrlen,
-                             void *user_data) 
+                             void *user_data)
 {
-    quic_endpoint_t *ep = (quic_endpoint_t *)user_data;
+    quic_endpoint_t *ep = quic_conn_ep(user_data);
     if (!ep || ep->quic_fd < 0 || vlen == 0 || !msg_iov) {
         return XQC_SOCKET_ERROR;
     }
 
-    struct sockaddr_in *peer_addr, *local_addr;
+    struct sockaddr_in *peer_addr;
+    struct in_addr local_ip;
     socklen_t namelen;
-    resolve_path_addrs(ep, path_id, _peer_addr, _peer_addrlen, &peer_addr, &local_addr, &namelen);
+    int fd = resolve_path_addrs(user_data, path_id, _peer_addr, _peer_addrlen,
+                                &peer_addr, &local_ip, &namelen);
 
     struct mmsghdr msgs[vlen];
     cmsg_pktinfo_t cbufs[vlen];
@@ -273,15 +321,15 @@ static ssize_t write_mmsg_ex(uint64_t path_id,
         cmsg->cmsg_level = IPPROTO_IP;
         cmsg->cmsg_type  = IP_PKTINFO;
         cmsg->cmsg_len   = CMSG_LEN(sizeof(struct in_pktinfo));
-        ((struct in_pktinfo *)CMSG_DATA(cmsg))->ipi_spec_dst = local_addr->sin_addr;
+        ((struct in_pktinfo *)CMSG_DATA(cmsg))->ipi_spec_dst = local_ip;
     }
-    
+
     LOG_DEBUG("[%s-quic] write_mmsg_ex: calling sendmmsg for path_id %lu (batch of %u datagrams)\n",
              ep->mode == QUIC_MODE_SERVER ? "server" : "client",
              (unsigned long)path_id, vlen);
 
     int sent = ep->rtp_encap ? quic_rtp_sendmmsg(ep, (unsigned)path_id, msgs, vlen)
-                             : sendmmsg(ep->quic_fd, msgs, vlen, 0);
+                             : sendmmsg(fd, msgs, vlen, 0);
     if (sent < 0) {
         return (errno == EAGAIN || errno == EWOULDBLOCK) ? XQC_SOCKET_EAGAIN : XQC_SOCKET_ERROR;
     }
@@ -303,6 +351,145 @@ static ssize_t cid_generate_cb(const xqc_cid_t *ori_cid, uint8_t *cid_buf,
         cid_buf[i] = (uint8_t)(rand() & 0xFF);
     }
     return 8;
+}
+
+static void packet_read_cb(int fd, short what, void *arg);
+
+/* A non-blocking UDP socket on INADDR_ANY:port that reports each packet's
+   destination address (IP_PKTINFO). Returns the descriptor or -1. */
+static int open_udp_socket(uint16_t port, int reuse_addr) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    if (reuse_addr) {
+        int reuse = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    }
+    int pktinfo = 1;
+    setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &pktinfo, sizeof(pktinfo));
+
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET,
+        .sin_addr.s_addr = htonl(INADDR_ANY),
+        .sin_port = htons(port)
+    };
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/*
+ * Client paths.
+ *
+ * The client keeps one path per (local address, peer address) pair: a slot.
+ * Slot 0 is the connection's initial path; the others are created once xquic
+ * has spare path ids. A path xquic removes (it received nothing for the idle
+ * timeout) is not created again: the path probe pings keep a working path from
+ * reaching that timeout, and a new connection starts with every path.
+ */
+
+/* Give a slot its own socket, so its path has its own source port. */
+static int open_path_socket(quic_endpoint_t *ep, quic_path_slot_t *s) {
+    int fd = open_udp_socket(0, 0);
+    if (fd < 0) return -1;
+
+    s->ev = event_new(ep->eb, fd, EV_READ | EV_PERSIST, packet_read_cb, ep);
+    if (!s->ev) {
+        close(fd);
+        return -1;
+    }
+    event_add(s->ev, NULL);
+    s->fd = fd;
+    return 0;
+}
+
+/* Stop reading a slot's socket now; close it later, from the probe timer. A path
+   can be removed from inside that very socket's read callback. */
+static void retire_path_socket(quic_endpoint_t *ep, quic_path_slot_t *s) {
+    if (s->fd < 0) return;
+
+    if (s->ev) event_del(s->ev);
+    if (ep->num_retired < (int)(sizeof(ep->retired) / sizeof(ep->retired[0]))) {
+        ep->retired[ep->num_retired].fd = s->fd;
+        ep->retired[ep->num_retired].ev = s->ev;
+        ep->num_retired++;
+    }
+    /* else: leaked until the endpoint stops; the table holds two generations
+       of every slot and is emptied ten times a second */
+    s->fd = -1;
+    s->ev = NULL;
+}
+
+static void close_retired_sockets(quic_endpoint_t *ep) {
+    for (int i = 0; i < ep->num_retired; i++) {
+        if (ep->retired[i].ev) event_free(ep->retired[i].ev);
+        close(ep->retired[i].fd);
+    }
+    ep->num_retired = 0;
+}
+
+/* Lay the slots out for a new connection attempt to peer ep->path_idx. The order
+   is the one paths are created in, so path id i lands on slot i as before. */
+static void client_reset_paths(quic_endpoint_t *ep) {
+    int n = ep->num_local_addrs * ep->num_peer_addrs;
+    if (n > MAX_PATHS) n = MAX_PATHS;
+
+    for (int i = 0; i < ep->num_slots; i++) {
+        retire_path_socket(ep, &ep->slots[i]);
+    }
+    for (int i = 0; i < MAX_PATHS; i++) {
+        ep->slot_of_path[i] = -1;
+    }
+    for (int i = 0; i < n; i++) {
+        quic_path_slot_t *s = &ep->slots[i];
+        memset(s, 0, sizeof(*s));
+        s->local_idx = (i / ep->num_peer_addrs) % ep->num_local_addrs;
+        s->peer_idx = (i + ep->path_idx) % ep->num_peer_addrs;
+        s->fd = -1;
+    }
+    ep->num_slots = n;
+
+    ep->slots[0].live = 1;
+    ep->slot_of_path[0] = 0;
+
+    ep->num_paths = 1;
+    ep->creating_slot = -1;
+}
+
+/* Create the paths of the slots that have none yet, in slot order. */
+static void client_create_paths(quic_endpoint_t *ep) {
+    if (!ep->conn || ep->stopping) return;
+
+    while (ep->num_paths < ep->num_slots) {
+        int i = ep->num_paths;
+        quic_path_slot_t *s = &ep->slots[i];
+
+        if (ep->per_path_sockets && open_path_socket(ep, s) < 0) {
+            LOG_ERROR("[client-multipath] no socket for path slot %d\n", i);
+            break;
+        }
+
+        uint64_t new_path_id = 0;
+        ep->creating_slot = i;
+        int ret = xqc_conn_create_path(ep->engine, &ep->cid, &new_path_id,
+                                       quic_fec_path_standby(ep, i));
+        ep->creating_slot = -1;
+
+        if (ret != XQC_OK) {
+            retire_path_socket(ep, s);
+            LOG_ERROR("[client-multipath] failed to create path for slot %d: %d\n", i, ret);
+            break;
+        }
+
+        LOG_INFO("[client-multipath] created path %lu\n", new_path_id);
+        s->live = 1;
+        s->path_id = new_path_id;
+        if (new_path_id < MAX_PATHS) ep->slot_of_path[new_path_id] = i;
+        ep->num_paths++;
+    }
 }
 
 // QUIC stream callbacks
@@ -374,17 +561,23 @@ static int conn_create_notify(xqc_connection_t *conn, const xqc_cid_t *cid, void
     xqc_conn_set_alp_user_data(conn, ep);
     return 0; 
 }
-static int conn_close_notify(xqc_connection_t *conn, const xqc_cid_t *cid, void *user_data, void *proto_data) { 
+static int conn_close_notify(xqc_connection_t *conn, const xqc_cid_t *cid, void *user_data, void *proto_data) {
     quic_endpoint_t *ep = (quic_endpoint_t *)user_data;
     if (!ep) return 0;
 
-    if (ep->mode == QUIC_MODE_CLIENT && !ep->connected
+    /* a connection this endpoint has already replaced */
+    if (ep->conn && ep->conn != conn) return 0;
+
+    /* Not while stopping: xqc_connect here would start a connection on an
+       engine that is being destroyed. */
+    if (ep->mode == QUIC_MODE_CLIENT && !ep->connected && !ep->stopping
         && ep->path_idx + 1 < ep->num_peer_addrs)
     {
         char ip[INET_ADDRSTRLEN];
         inet_ntop(AF_INET, &ep->peer_addrs[ep->path_idx].sin_addr, ip, sizeof(ip));
         LOG_INFO("[quic] connection failed to establish with %s:%u, trying next peer addr\n", ip, ntohs(ep->peer_addrs[ep->path_idx].sin_port));
         ep->path_idx++;
+        client_reset_paths(ep);
         const xqc_cid_t *cidp = xqc_connect(ep->engine, &ep->ep_conn_settings, NULL, 0, "localhost", 0,
                                             &ep->ep_ssl_config,
                                             (struct sockaddr*)&ep->peer_addrs[ep->path_idx], sizeof(ep->peer_addrs[ep->path_idx]),
@@ -400,7 +593,7 @@ static int conn_close_notify(xqc_connection_t *conn, const xqc_cid_t *cid, void 
     ep->conn = NULL;
     ep->stream = NULL;
     ep->connected = 0;
-    return 0; 
+    return 0;
 }
 static void conn_handshake_finished(xqc_connection_t *conn, void *user_data, void *proto_data) {
     LOG_INFO("[quic] handshake finished\n");
@@ -421,8 +614,11 @@ static void conn_handshake_finished(xqc_connection_t *conn, void *user_data, voi
 // QUIC server accept callback
 static int server_accept(xqc_engine_t *eng, xqc_connection_t *conn, const xqc_cid_t *cid, void *user_data) {
     LOG_INFO("[server-quic] new connection accepted\n");
-    quic_endpoint_t *ep = (quic_endpoint_t *)user_data;
+    quic_endpoint_t *ep = quic_conn_ep(user_data);
     if (!ep) return -1;
+
+    if (ep->multi) return quic_conn_accept(ep, conn, cid);
+
     ep->conn = conn;
     if (cid) memcpy(&ep->cid, cid, sizeof(ep->cid));
     ep->max_dgram_header_id = 0;
@@ -433,24 +629,40 @@ static int server_accept(xqc_engine_t *eng, xqc_connection_t *conn, const xqc_ci
 
 // QUIC multipath callbacks
 void ready_to_create_path_notify(const xqc_cid_t *cid, void *user_data) {
-    quic_endpoint_t *ep = (quic_endpoint_t *)user_data;
+    quic_endpoint_t *ep = quic_conn_ep(user_data);
     if (!ep || ep->mode != QUIC_MODE_CLIENT) return;
     LOG_INFO("[client-multipath] ready to create new path\n");
-    while(ep->num_paths < ep->num_local_addrs * ep->num_peer_addrs && ep->num_paths < MAX_PATHS) {
-        uint64_t new_path_id = 0;
-        int ret = xqc_conn_create_path(ep->engine, cid, &new_path_id, quic_fec_path_standby(ep, ep->num_paths));
-        if (ret == XQC_OK) {
-            LOG_INFO("[client-multipath] created path %lu\n", new_path_id);
-            ep->num_paths++;
-        } else {
-            LOG_ERROR("[client-multipath] failed to create path for address %d: %d\n", ep->num_paths, ret);
-            break;
-        }
-    }
+    client_create_paths(ep);
 }
-int path_created_notify(xqc_connection_t *conn, const xqc_cid_t *cid, uint64_t path_id, void *user_data) { 
+int path_created_notify(xqc_connection_t *conn, const xqc_cid_t *cid, uint64_t path_id, void *user_data) {
     LOG_INFO("[multipath] sub-path %lu established successfully.\n", path_id);
-    return 0; 
+    return 0;
+}
+
+/* xquic closed a path: a client stops using that path's socket. */
+static void path_removed_notify(const xqc_cid_t *cid, uint64_t path_id, void *user_data) {
+    quic_endpoint_t *ep = quic_conn_ep(user_data);
+    if (!ep || ep->mode != QUIC_MODE_CLIENT || path_id >= MAX_PATHS) return;
+
+    int slot = ep->slot_of_path[path_id];
+    if (slot < 0) return;
+
+    LOG_INFO("[client-multipath] path %lu removed\n", path_id);
+    ep->slot_of_path[path_id] = -1;
+    ep->slots[slot].live = 0;
+    retire_path_socket(ep, &ep->slots[slot]);
+}
+
+/* The connection's own id can change; pings and close look it up by that id. */
+static void conn_update_cid_notify(xqc_connection_t *conn, const xqc_cid_t *retire_cid,
+                                   const xqc_cid_t *new_cid, void *user_data) {
+    quic_conn_t *qc = quic_conn_of(user_data);
+    quic_endpoint_t *ep = quic_conn_ep(user_data);
+    if (qc) {
+        quic_conn_set_cid(qc, new_cid);
+    } else if (ep && ep->conn == conn) {
+        memcpy(&ep->cid, new_cid, sizeof(ep->cid));
+    }
 }
 
 // QUIC datagram callbacks
@@ -498,9 +710,20 @@ static void engine_timer_cb(int fd, short what, void *arg) {
     xqc_engine_main_logic(ep->engine);
 }
 
+/* Every PATH_PROBE_INTERVAL_US: ping each active path of each connection, so a
+   path the scheduler is not using still receives (ACKs) and does not idle out. */
 static void path_probe_cb(int fd, short what, void *arg) {
     quic_endpoint_t *ep = (quic_endpoint_t *)arg;
-    if (!ep || !ep->engine || !ep->conn || !ep->connected) return;
+    if (!ep || !ep->engine || ep->stopping) return;
+
+    close_retired_sockets(ep);
+
+    if (ep->multi) {
+        quic_conn_ping_all(ep);
+        return;
+    }
+
+    if (!ep->conn || !ep->connected) return;
     xqc_conn_send_ping(ep->engine, &ep->cid, NULL);
 }
 
@@ -580,42 +803,135 @@ static void packet_read_cb(int fd, short what, void *arg) {
 
 // External QUIC Endpoint Initialization
 static int init_quic_socket_and_events(quic_endpoint_t *ep, uint16_t port) {
-    ep->quic_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    ep->quic_fd = open_udp_socket(port, 1);
     if (ep->quic_fd < 0) return -1;
 
-    fcntl(ep->quic_fd, F_SETFL, O_NONBLOCK);
-    int reuse = 1;
-    setsockopt(ep->quic_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-    int pktinfo = 1;
-    setsockopt(ep->quic_fd, IPPROTO_IP, IP_PKTINFO, &pktinfo, sizeof(pktinfo));
-
-    struct sockaddr_in addr = {
-        .sin_family = AF_INET,
-        .sin_addr.s_addr = htonl(INADDR_ANY),
-        .sin_port = htons(port)
-    };
-    if (bind(ep->quic_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) return -1;
-
     ep->quic_ev = event_new(ep->eb, ep->quic_fd, EV_READ | EV_PERSIST, packet_read_cb, ep);
+    ep->timer_ev = event_new(ep->eb, -1, 0, engine_timer_cb, ep);
+    ep->probe_ev = event_new(ep->eb, -1, EV_PERSIST, path_probe_cb, ep);
+    if (!ep->quic_ev || !ep->timer_ev || !ep->probe_ev) return -1;
+
     event_add(ep->quic_ev, NULL);
 
-    ep->timer_ev = event_new(ep->eb, -1, 0, engine_timer_cb, ep);
     struct timeval tv = {0, 10000};
     event_add(ep->timer_ev, &tv);
 
-    ep->probe_ev = event_new(ep->eb, -1, EV_PERSIST, path_probe_cb, ep);
     struct timeval probe_tv = {0, PATH_PROBE_INTERVAL_US};
     event_add(ep->probe_ev, &probe_tv);
 
     return 0;
 }
-quic_endpoint_t *quic_client_start(const quic_client_config_t *config) {
-    if (!config) return NULL;
 
+/* A zeroed endpoint owned by the calling thread, with every descriptor marked
+   unopened so endpoint_destroy is safe at any point of a failed start. */
+static quic_endpoint_t *endpoint_alloc(quic_mode_t mode) {
     quic_endpoint_t *ep = calloc(1, sizeof(quic_endpoint_t));
     if (!ep) return NULL;
 
-    ep->mode = QUIC_MODE_CLIENT;
+    ep->mode = mode;
+    ep->quic_fd = -1;
+    ep->creating_slot = -1;
+    for (int i = 0; i < MAX_PATHS; i++) {
+        ep->slots[i].fd = -1;
+        ep->slot_of_path[i] = -1;
+    }
+    return ep;
+}
+
+/* Free an endpoint in any state: fully running, or half built by a start that
+   failed. The single way out for both, so nothing is left open by either. */
+static void endpoint_destroy(quic_endpoint_t *ep) {
+    ep->stopping = 1;
+
+    quic_rtp_stop(ep);
+    quic_fec_stop(ep);
+
+    /* Tell the peers, then let the engine send those frames. */
+    if (ep->engine) {
+        if (ep->conn) {
+            xqc_conn_close(ep->engine, &ep->cid);
+            ep->conn = NULL;
+        }
+        quic_conn_close_all(ep);
+        xqc_engine_main_logic(ep->engine);
+    }
+
+    if (ep->eb) {
+        event_base_loopbreak(ep->eb);
+    }
+
+    /* Destroys every connection still open; a multi-connection server gets
+       conn_close_cb for each while the loop still exists. */
+    if (ep->engine) {
+        xqc_engine_destroy(ep->engine);
+        ep->engine = NULL;
+    }
+    quic_conn_free_all(ep);
+
+    if (ep->qlog_file) {
+        fclose(ep->qlog_file);
+        ep->qlog_file = NULL;
+    }
+
+    for (int i = 0; i < MAX_PATHS; i++) {
+        if (ep->slots[i].fd < 0) continue;
+        if (ep->slots[i].ev) event_free(ep->slots[i].ev);
+        close(ep->slots[i].fd);
+        ep->slots[i].fd = -1;
+    }
+    close_retired_sockets(ep);
+
+    if (ep->quic_ev) event_free(ep->quic_ev);
+    if (ep->timer_ev) event_free(ep->timer_ev);
+    if (ep->probe_ev) event_free(ep->probe_ev);
+
+    if (ep->quic_fd >= 0) {
+        close(ep->quic_fd);
+        ep->quic_fd = -1;
+    }
+
+    if (ep->eb) {
+        event_base_free(ep->eb);
+    }
+
+    free(ep);
+}
+
+/* Copy up to `cap` dotted-quad addresses into out[]; -1 if one does not parse. */
+static int parse_addrs(const char *const *ips, size_t n, size_t cap, uint16_t port,
+                       struct sockaddr_in *out, int *out_n) {
+    for (size_t i = 0; i < n && i < cap && *out_n < MAX_PATHS; i++) {
+        struct sockaddr_in *addr = &out[*out_n];
+        addr->sin_family = AF_INET;
+        addr->sin_port = htons(port);
+        if (!ips[i] || inet_pton(AF_INET, ips[i], &addr->sin_addr) != 1) {
+            quic_log(QUIC_LOG_ERROR, "[quic] not an IPv4 address: %s\n",
+                     ips[i] ? ips[i] : "(null)");
+            return -1;
+        }
+        (*out_n)++;
+    }
+    return 0;
+}
+quic_endpoint_t *quic_client_start(const quic_client_config_t *config) {
+    if (!config) return NULL;
+
+    if (config->num_peer_addrs == 0) {
+        quic_log(QUIC_LOG_ERROR, "[quic] client needs at least one peer address\n");
+        return NULL;
+    }
+    if (config->per_path_sockets
+        && (config->rtp_encap || config->rtp_pdu_set || config->rtp_tag))
+    {
+        /* the RTP send helpers write to quic_fd only */
+        quic_log(QUIC_LOG_ERROR, "[quic] per_path_sockets cannot be combined with RTP\n");
+        return NULL;
+    }
+
+    quic_endpoint_t *ep = endpoint_alloc(QUIC_MODE_CLIENT);
+    if (!ep) return NULL;
+
+    ep->per_path_sockets = config->per_path_sockets;
     quic_rtp_init(ep, config->rtp_encap, config->rtp_pdu_set, config->rtp_tag);
     if (config->qlog && config->qlog[0] != '\0') {
         ep->qlog_file = fopen(config->qlog, "wb");
@@ -654,34 +970,32 @@ quic_endpoint_t *quic_client_start(const quic_client_config_t *config) {
         memset(ep->dgram_header_win, 0, sizeof(ep->dgram_header_win));
     }
 
-    for (size_t i = 0; i < config->num_peer_addrs && i < MAX_PATHS; i++) {
-        struct sockaddr_in *addr = &ep->peer_addrs[ep->num_peer_addrs++];
-        addr->sin_family = AF_INET;
-        addr->sin_port = htons(config->peer_port ? config->peer_port : 8000);
-        inet_pton(AF_INET, config->peer_ips[i], &addr->sin_addr);
-    }
-
-    for (size_t i = 0; i < config->num_local_addrs && i < MAX_PATHS; i++) {
-        struct sockaddr_in *addr = &ep->local_addrs[ep->num_local_addrs++];
-        addr->sin_family = AF_INET;
-        addr->sin_port = htons(0);
-        inet_pton(AF_INET, config->local_ips[i], &addr->sin_addr);
+    /* the config arrays hold four entries each */
+    if (parse_addrs(config->peer_ips, config->num_peer_addrs, 4,
+                    config->peer_port ? config->peer_port : 8000,
+                    ep->peer_addrs, &ep->num_peer_addrs) < 0
+        || parse_addrs(config->local_ips, config->num_local_addrs, 4, 0,
+                       ep->local_addrs, &ep->num_local_addrs) < 0)
+    {
+        endpoint_destroy(ep);
+        return NULL;
     }
     if (ep->num_local_addrs == 0) ep->num_local_addrs = 1;
     if (ep->num_paths == 0) ep->num_paths = 1;
 
     ep->eb = event_base_new();
-    
+    if (!ep->eb) { endpoint_destroy(ep); return NULL; }
+
     xqc_config_t cfg;
     xqc_engine_get_default_config(&cfg, XQC_ENGINE_CLIENT);
     cfg.sendmmsg_on = config->sendmmsg_on;
 
     xqc_engine_callback_t eng_cb = {
         .set_event_timer = set_event_timer,
-        .log_callbacks = { 
-            .xqc_log_write_err = quic_log_write, 
+        .log_callbacks = {
+            .xqc_log_write_err = quic_log_write,
             .xqc_log_write_stat = quic_log_write,
-            .xqc_qlog_event_write = qlog_event_write 
+            .xqc_qlog_event_write = qlog_event_write
         }
     };
 
@@ -690,11 +1004,13 @@ quic_endpoint_t *quic_client_start(const quic_client_config_t *config) {
         .write_socket_ex = write_socket_ex,
         .write_mmsg = write_mmsg,
         .write_mmsg_ex = write_mmsg_ex,
+        .conn_update_cid_notify = conn_update_cid_notify,
         .cert_verify_cb = cert_verify_cb,
         .save_token = save_token_cb,
         .save_session_cb = save_session_cb,
         .ready_to_create_path_notify = ready_to_create_path_notify,
-        .path_created_notify = path_created_notify
+        .path_created_notify = path_created_notify,
+        .path_removed_notify = path_removed_notify
     };
 
     xqc_engine_ssl_config_t ssl_cfg = {
@@ -703,7 +1019,7 @@ quic_endpoint_t *quic_client_start(const quic_client_config_t *config) {
     };
 
     ep->engine = xqc_engine_create(XQC_ENGINE_CLIENT, &cfg, &ssl_cfg, &eng_cb, &trans_cb, ep);
-    if (!ep->engine) { free(ep); return NULL; }
+    if (!ep->engine) { endpoint_destroy(ep); return NULL; }
 
     xqc_app_proto_callbacks_t ap_cbs = {
         .conn_cbs = {
@@ -727,22 +1043,23 @@ quic_endpoint_t *quic_client_start(const quic_client_config_t *config) {
     xqc_engine_register_alpn(ep->engine, "raw", 3, &ap_cbs, NULL);
 
     if (init_quic_socket_and_events(ep, 0) < 0) {
-        free(ep);
+        endpoint_destroy(ep);
         return NULL;
     }
 
     xqc_conn_ssl_config_t conn_ssl_config = {0};
 
     ep->path_idx = 0;
+    client_reset_paths(ep);
     quic_fec_init(ep, &config->fec, &conn_settings);
     ep->ep_conn_settings = conn_settings;
     ep->ep_ssl_config = conn_ssl_config;
 
     const xqc_cid_t *cidp = xqc_connect(ep->engine, &ep->ep_conn_settings, NULL, 0, "localhost", 0,
-                                        &ep->ep_ssl_config, 
+                                        &ep->ep_ssl_config,
                                         (struct sockaddr*)&ep->peer_addrs[ep->path_idx], sizeof(ep->peer_addrs[ep->path_idx]),
                                         "raw", ep);
-    if (!cidp) { free(ep); return NULL; }
+    if (!cidp) { endpoint_destroy(ep); return NULL; }
     memcpy(&ep->cid, cidp, sizeof(ep->cid));
 
     return ep;
@@ -751,10 +1068,13 @@ quic_endpoint_t *quic_client_start(const quic_client_config_t *config) {
 quic_endpoint_t *quic_server_start(const quic_server_config_t *config) {
     if (!config) return NULL;
 
-    quic_endpoint_t *ep = calloc(1, sizeof(quic_endpoint_t));
+    int multi = quic_conn_config_mode(config);
+    if (multi < 0) return NULL;
+
+    quic_endpoint_t *ep = endpoint_alloc(QUIC_MODE_SERVER);
     if (!ep) return NULL;
 
-    ep->mode = QUIC_MODE_SERVER;
+    quic_conn_server_init(ep, config);
     quic_rtp_init(ep, config->rtp_encap, config->rtp_pdu_set, config->rtp_tag);
     if (config->qlog && config->qlog[0] != '\0') {
         ep->qlog_file = fopen(config->qlog, "wb");
@@ -766,6 +1086,7 @@ quic_endpoint_t *quic_server_start(const quic_server_config_t *config) {
     ep->datagram_mode = config->enable_datagram;
 
     ep->eb = event_base_new();
+    if (!ep->eb) { endpoint_destroy(ep); return NULL; }
 
     xqc_config_t cfg;
     xqc_engine_get_default_config(&cfg, XQC_ENGINE_SERVER);
@@ -774,22 +1095,25 @@ quic_endpoint_t *quic_server_start(const quic_server_config_t *config) {
     xqc_engine_callback_t eng_cb = {
         .set_event_timer = set_event_timer,
         .cid_generate_cb = cid_generate_cb,
-        .log_callbacks = { 
-            .xqc_log_write_err = quic_log_write, 
+        .log_callbacks = {
+            .xqc_log_write_err = quic_log_write,
             .xqc_log_write_stat = quic_log_write,
-            .xqc_qlog_event_write = qlog_event_write 
+            .xqc_qlog_event_write = qlog_event_write
         }
     };
 
     xqc_transport_callbacks_t trans_cb = {
         .server_accept = server_accept,
+        .server_refuse = quic_conn_refuse,
         .write_socket = write_socket,
         .write_socket_ex = write_socket_ex,
         .write_mmsg = write_mmsg,
         .write_mmsg_ex = write_mmsg_ex,
+        .conn_update_cid_notify = conn_update_cid_notify,
         .cert_verify_cb = cert_verify_cb,
         .ready_to_create_path_notify = ready_to_create_path_notify,
-        .path_created_notify = path_created_notify
+        .path_created_notify = path_created_notify,
+        .path_removed_notify = path_removed_notify
     };
 
     xqc_engine_ssl_config_t ssl_cfg = {
@@ -821,11 +1145,12 @@ quic_endpoint_t *quic_server_start(const quic_server_config_t *config) {
         .cong_ctrl_callback = get_cong_ctrl_cb(config->congestion)
     };
 
-    for (size_t i = 0; i < config->num_local_addrs && i < MAX_PATHS; i++) {
-        struct sockaddr_in *addr = &ep->local_addrs[ep->num_local_addrs++];
-        addr->sin_family = AF_INET;
-        addr->sin_port = htons(0);
-        inet_pton(AF_INET, config->local_ips[i], &addr->sin_addr);
+    /* With no local_ips a server replies from the address each path arrived on. */
+    if (parse_addrs(config->local_ips, config->num_local_addrs, 4, 0,
+                    ep->local_addrs, &ep->num_local_addrs) < 0)
+    {
+        endpoint_destroy(ep);
+        return NULL;
     }
 
     if (config->enable_datagram) {
@@ -837,10 +1162,13 @@ quic_endpoint_t *quic_server_start(const quic_server_config_t *config) {
     if (ep->num_paths == 0) ep->num_paths = 1;
 
     ep->engine = xqc_engine_create(XQC_ENGINE_SERVER, &cfg, &ssl_cfg, &eng_cb, &trans_cb, ep);
-    if (!ep->engine) { free(ep); return NULL; }
+    if (!ep->engine) { endpoint_destroy(ep); return NULL; }
 
     quic_fec_init(ep, &config->fec, &conn_settings);
     xqc_server_set_conn_settings(ep->engine, &conn_settings);
+
+    xqc_app_proto_callbacks_t mc_cbs;
+    quic_conn_app_callbacks(&mc_cbs);
 
     xqc_app_proto_callbacks_t ap_cbs = {
         .conn_cbs = {
@@ -861,11 +1189,11 @@ quic_endpoint_t *quic_server_start(const quic_server_config_t *config) {
             .datagram_acked_notify = datagram_acked_notify,
         }
     };
-    xqc_engine_register_alpn(ep->engine, "raw", 3, &ap_cbs, NULL);
+    xqc_engine_register_alpn(ep->engine, "raw", 3, multi ? &mc_cbs : &ap_cbs, NULL);
 
     uint16_t listen_port = config->listen_port ? config->listen_port : 8000;
     if (init_quic_socket_and_events(ep, listen_port) < 0) {
-        free(ep);
+        endpoint_destroy(ep);
         return NULL;
     }
 
@@ -879,7 +1207,7 @@ int quic_send(quic_endpoint_t *ep, const uint8_t *data, size_t len) {
 
     if (ep->datagram_mode) {
         uint8_t buf[MAX_DGRAM_SIZE];
-        if (len + DGRAM_HEADER_SIZE > sizeof(buf)) return -1;
+        if (len + DGRAM_HEADER_SIZE > sizeof(buf)) return -XQC_EDGRAM_TOO_LARGE;
 
         uint16_t dgram_header_id = ep->dgram_header_id++;
         uint64_t dgram_id = pack_dgram_id(ep->msg_id++, 0, 0, dgram_header_id);
@@ -888,7 +1216,7 @@ int quic_send(quic_endpoint_t *ep, const uint8_t *data, size_t len) {
         memcpy(buf, &net_header_id, DGRAM_HEADER_SIZE);
         memcpy(buf + DGRAM_HEADER_SIZE, data, len);
 
-        LOG_DEBUG("[quic] packed dgram: msg_id=%u, frag_idx=0, max_frag_idx=0, wire_id=%u, full_dgram_id=%lu\n", 
+        LOG_DEBUG("[quic] packed dgram: msg_id=%u, frag_idx=0, max_frag_idx=0, wire_id=%u, full_dgram_id=%lu\n",
             ep->msg_id - 1, dgram_header_id, (unsigned long)dgram_id);
 
         return xqc_datagram_send(ep->conn, buf, len + DGRAM_HEADER_SIZE, &dgram_id, quic_fec_dgram_qos(ep));
@@ -897,6 +1225,7 @@ int quic_send(quic_endpoint_t *ep, const uint8_t *data, size_t len) {
     }
     return -1;
 }
+
 int quic_send_msg(quic_endpoint_t *ep, struct iovec *iov, size_t iov_size) {
     if (!ep || !ep->conn || !iov || iov_size == 0) return -1;
 
@@ -951,56 +1280,5 @@ int quic_send_msg(quic_endpoint_t *ep, struct iovec *iov, size_t iov_size) {
 void quic_endpoint_stop(quic_endpoint_t *ep) {
     if (!ep) return;
 
-    if (ep->rtp_encap) {
-        quic_rtp_stop(ep);
-    }
-
-    quic_fec_stop(ep);
-
-    if (ep->engine && ep->conn) {
-        xqc_conn_close(ep->engine, &ep->cid);
-        ep->conn = NULL;
-        xqc_engine_main_logic(ep->engine);
-    }
-
-    if (ep->eb) {
-        event_base_loopbreak(ep->eb);
-    }
-
-    if (ep->qlog_file) {
-        fclose(ep->qlog_file);
-        ep->qlog_file = NULL;
-    }
-
-    if (ep->engine) {
-        xqc_engine_destroy(ep->engine);
-        ep->engine = NULL;
-    }
-
-    if (ep->quic_ev) {
-        event_free(ep->quic_ev);
-        ep->quic_ev = NULL;
-    }
-
-    if (ep->timer_ev) {
-        event_free(ep->timer_ev);
-        ep->timer_ev = NULL;
-    }
-
-    if (ep->probe_ev) {
-        event_free(ep->probe_ev);
-        ep->probe_ev = NULL;
-    }
-
-    if (ep->quic_fd >= 0) {
-        close(ep->quic_fd);
-        ep->quic_fd = -1;
-    }
-
-    if (ep->eb) {
-        event_base_free(ep->eb);
-        ep->eb = NULL;
-    }
-
-    free(ep);
+    endpoint_destroy(ep);
 }

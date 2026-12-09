@@ -501,6 +501,7 @@ add_library(
     "api/quic_api.c"
     "api/quic_rtp.c"
     "api/quic_fec.c"
+    "api/quic_conn.c"
 )
 
 target_link_libraries(

@@ -12,6 +12,12 @@
 extern "C" {
 #endif
 
+/*
+ * Threading: xquic has no internal locking, so every call below that takes an
+ * endpoint or a connection must be made on the thread that started the
+ * endpoint. Callbacks run on that thread too, from inside quic_endpoint_step().
+ */
+
 #define CONNECTION_TIMEOUT 10000
 
 #define MAX_PATHS 16
@@ -22,16 +28,40 @@ struct event;
 
 typedef struct quic_endpoint quic_endpoint_t;
 
+/* One accepted connection of a multi-connection server (see quic_server_config_t). */
+typedef struct quic_conn quic_conn_t;
+
 /* Callback function to deliver received payload data to the application */
 typedef void (*quic_recv_cb)(const uint8_t *data, size_t len, void *user_data);
 
+/*
+ * Multi-connection server callbacks. user_data is quic_server_config_t.user_data.
+ * For one connection the order is always open, any number of recv, close; the
+ * handle is invalid once close returns.
+ */
+typedef void (*quic_conn_open_cb)(quic_conn_t *conn, void *user_data);
+typedef void (*quic_conn_close_cb)(quic_conn_t *conn, void *user_data);
+typedef void (*quic_conn_recv_cb)(quic_conn_t *conn, const uint8_t *data, size_t len,
+                                  void *user_data);
+
 typedef enum {
     QUIC_MODE_CLIENT,
-    QUIC_MODE_SERVER
+    QUIC_MODE_SERVER,
+    QUIC_MODE_CONN      /* tags a quic_conn_t; never an endpoint's mode */
 } quic_mode_t;
 
+/* One (local address, peer address) pair a client keeps a path on. */
+typedef struct {
+    int local_idx;
+    int peer_idx;
+    int live;               /* a path for this pair exists right now */
+    uint64_t path_id;
+    int fd;                 /* this path's own socket; -1 = shares quic_fd */
+    struct event *ev;
+} quic_path_slot_t;
+
 struct quic_endpoint {
-    quic_mode_t mode;
+    quic_mode_t mode;       /* must stay first: callbacks tell it from a quic_conn_t */
     xqc_engine_t *engine;
     FILE *qlog_file;
     struct event_base *eb;
@@ -83,6 +113,30 @@ struct quic_endpoint {
 
     int fec_on;
     uint32_t fec_standby_mask;  /* bit i: path index i is created as standby */
+
+    /* lifecycle */
+    int stopping;               /* inside quic_endpoint_stop */
+
+    /* multi-connection server */
+    int multi;
+    quic_conn_t *conns;
+    quic_conn_open_cb conn_open_cb;
+    quic_conn_close_cb conn_close_cb;
+    quic_conn_recv_cb conn_recv_cb;
+
+    /* client paths: slot i is one (local, peer) pair; slot 0 is the initial path */
+    int per_path_sockets;
+    quic_path_slot_t slots[MAX_PATHS];
+    int num_slots;
+    int slot_of_path[MAX_PATHS];    /* path id -> slot, -1 = none */
+    int creating_slot;              /* slot whose path is being created, or -1 */
+    /* Sockets of removed paths, closed from the probe timer: never from inside
+       their own read callback. */
+    struct {
+        int fd;
+        struct event *ev;
+    } retired[2 * MAX_PATHS];
+    int num_retired;
 };
 
 
@@ -154,6 +208,12 @@ typedef struct {
                                    the receiver checks it against the decrypted datagram and
                                    writes rtp_check_<client|server>.csv */
     quic_fec_config_t fec;      /* FEC for datagrams; all zero = off */
+    int per_path_sockets;       /* 1 = every path after the first sends from its own
+                                   UDP socket (its own source port). Needed when the
+                                   peer addresses are NAT'd to one server address: the
+                                   server refuses a second path whose local and peer
+                                   address both equal an active path's. Not with
+                                   rtp_encap. */
 } quic_client_config_t;
 
 typedef struct {
@@ -185,22 +245,47 @@ typedef struct {
                                    the receiver checks it against the decrypted datagram and
                                    writes rtp_check_<client|server>.csv */
     quic_fec_config_t fec;      /* FEC for datagrams; all zero = off */
+
+    /* Multi-connection mode: set conn_recv_cb to serve any number of clients at
+       once. Each connection then has its own quic_conn_t; recv_cb, quic_send() and
+       is_connected() are not used, local_ips is ignored (replies leave from the
+       address each path arrived on), and enable_datagram must be 1 with rtp_encap
+       and rtp_tag off. Leave all three NULL for the single-connection behaviour. */
+    quic_conn_open_cb conn_open_cb;     /* optional */
+    quic_conn_close_cb conn_close_cb;   /* optional */
+    quic_conn_recv_cb conn_recv_cb;
 } quic_server_config_t;
 
 /**
- * Start QUIC Client in a background event loop thread.
+ * Start a QUIC client. The calling thread owns the endpoint from then on and must
+ * drive it with quic_endpoint_step(). Returns NULL on a
+ * bad configuration or a failed setup; nothing is left open in that case.
  */
 quic_endpoint_t *quic_client_start(const quic_client_config_t *config);
 
 /**
- * Start QUIC Server in a background event loop thread.
+ * Start a QUIC server. The calling thread owns the endpoint from then on and must
+ * drive it with quic_endpoint_step().
  */
 quic_endpoint_t *quic_server_start(const quic_server_config_t *config);
 
 /**
  * Send data over QUIC (Datagram or Stream depending on mode).
+ * Returns 0 or a negative xquic error; -XQC_EDGRAM_TOO_LARGE when the datagram
+ * does not fit the path MTU. Not for a multi-connection server.
  */
 int quic_send(quic_endpoint_t *ep, const uint8_t *data, size_t len);
+
+/**
+ * Multi-connection server: send one datagram to this connection's client.
+ */
+int quic_conn_send(quic_conn_t *conn, const uint8_t *data, size_t len);
+
+/**
+ * Multi-connection server: a pointer of the application's, kept per connection.
+ */
+void quic_conn_set_user_data(quic_conn_t *conn, void *user_data);
+void *quic_conn_get_user_data(const quic_conn_t *conn);
 
 /**
  * Send batch data over QUIC (Datagram or Stream depending on mode).
@@ -208,7 +293,9 @@ int quic_send(quic_endpoint_t *ep, const uint8_t *data, size_t len);
 int quic_send_msg(quic_endpoint_t *ep, struct iovec *iov, size_t iov_size);
 
 /**
- * Stop endpoint event loop and free resources.
+ * Stop the endpoint and free everything it owns. Not from inside a callback: set
+ * a flag there and stop after quic_endpoint_step() returns.
+ * A multi-connection server gets conn_close_cb for every open connection first.
  */
 void quic_endpoint_stop(quic_endpoint_t *ep);
 
