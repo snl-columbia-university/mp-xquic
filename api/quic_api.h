@@ -176,6 +176,10 @@ typedef enum {
 
 void quic_log(quic_log_level_t level, const char *fmt, ...);
 
+/* Independently of ACTIVE_LOG_LEVEL: with QUIC_LOG_PACKETS set in the environment,
+   an endpoint prints one line per packet it receives, with the address it came
+   from and the address it arrived on. */
+
 #define LOG_DEBUG(...) do { if (ACTIVE_LOG_LEVEL <= 0) quic_log(QUIC_LOG_DEBUG, __VA_ARGS__); } while(0)
 #define LOG_INFO(...)  do { if (ACTIVE_LOG_LEVEL <= 1) quic_log(QUIC_LOG_INFO,  __VA_ARGS__); } while(0)
 #define LOG_WARN(...)  do { if (ACTIVE_LOG_LEVEL <= 2) quic_log(QUIC_LOG_WARN,  __VA_ARGS__); } while(0)
