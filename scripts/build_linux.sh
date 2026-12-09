@@ -12,8 +12,9 @@
 #   JOBS        Parallel build jobs. Default: nproc. Use 1 on the 2 GB VMs.
 #   ARCH        Output directory name. Default: uname -m.
 #   BUILD_TYPE  CMake build type. Default: Release.
+#   API_TESTS   1 (default) also builds build-linux/$ARCH/out/bin/api_selftest.
 #
-# Output: build-linux/$ARCH/out/{include,lib}. Link an application with g++
+# Output: build-linux/$ARCH/out/{include,lib,bin}. Link an application with g++
 # (BoringSSL needs the C++ runtime):
 #   -lquic_api -lxquic-static -lssl -lcrypto -levent_core -lpthread -lm
 set -euo pipefail
@@ -21,6 +22,7 @@ set -euo pipefail
 JOBS="${JOBS:-$(nproc)}"
 ARCH="${ARCH:-$(uname -m)}"
 BUILD_TYPE="${BUILD_TYPE:-Release}"
+API_TESTS="${API_TESTS:-1}"
 
 LIBEVENT_VER=2.1.12-stable
 LIBEVENT_URL="https://github.com/libevent/libevent/releases/download/release-${LIBEVENT_VER}/libevent-${LIBEVENT_VER}.tar.gz"
@@ -97,7 +99,7 @@ EVENT_A="$B/libevent/lib/libevent_core.a"
 
 # One include dir holding libevent's source headers plus its generated event-config.h.
 rm -rf "$OUT"
-mkdir -p "$OUT/include" "$OUT/lib"
+mkdir -p "$OUT/include" "$OUT/lib" "$OUT/bin"
 cp -r "$LE_SRC/include/." "$OUT/include/"
 cp -r "$B/libevent/include/." "$OUT/include/"
 
@@ -117,8 +119,13 @@ cmake -S "$ROOT" -B "$B/xquic" "${COMMON[@]}" \
     -DXQC_ENABLE_EVENT_LOG=1 \
     -DXQC_ENABLE_TESTING=0 \
     -DGCOV=off \
-    -DXQC_BUILD_APPS=OFF
-cmake --build "$B/xquic" --target quic_api -j "$JOBS"
+    -DXQC_BUILD_APPS=OFF \
+    -DXQC_BUILD_API_TESTS="$API_TESTS"
+TARGETS=(quic_api)
+if [ "$API_TESTS" = 1 ]; then
+    TARGETS+=(api_selftest)
+fi
+cmake --build "$B/xquic" --target "${TARGETS[@]}" -j "$JOBS"
 
 # Configuring writes include/xquic/xqc_configure.h into the source tree; it is tracked.
 if ! git -C "$ROOT" diff --quiet -- include/xquic/xqc_configure.h; then
@@ -128,6 +135,9 @@ fi
 cp "$B/xquic/libquic_api.a" "$B/xquic/libxquic-static.a" "$SSL_A" "$CRYPTO_A" "$EVENT_A" "$OUT/lib/"
 cp "$ROOT"/api/quic_api.h "$ROOT"/api/quic_rtp.h "$ROOT"/api/quic_fec.h "$OUT/include/"
 cp -r "$ROOT/include/xquic" "$OUT/include/"
+if [ "$API_TESTS" = 1 ]; then
+    cp "$B/xquic/api_selftest" "$OUT/bin/"
+fi
 
 # What this SDK was built from, for builds that stamp it into their binaries.
 git -C "$ROOT" describe --always --dirty --abbrev=12 > "$OUT/COMMIT" 2>/dev/null || echo unknown > "$OUT/COMMIT"

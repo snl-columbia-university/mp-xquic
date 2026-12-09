@@ -21,6 +21,7 @@ option (XQC_ENABLE_RSC "enable fec scheme reed-solomon code" OFF)
 option (XQC_ENABLE_PKM "enable fec scheme packet mask" OFF)
 option (XQC_PING_ATTACK_PROTECT "enable ping attack protection" OFF)
 option (XQC_BUILD_APPS "build the simple_*/xr_*/ls_*/cg_* programs (host only)" ON)
+option (XQC_BUILD_API_TESTS "build api_selftest, the loopback test of the quic_api wrapper (host only)" OFF)
 
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
@@ -512,6 +513,26 @@ target_link_libraries(
     ${LIBEVENT_LIB}
     ${XQC_APP_SYS_LIBS}
 )
+
+# Loopback self-test of the wrapper: scripts/build_linux.sh builds and installs it.
+if(XQC_BUILD_API_TESTS)
+add_executable(
+    api_selftest
+    "api/tests/api_selftest.c"
+)
+target_include_directories(api_selftest PRIVATE "api")
+target_link_libraries(
+    api_selftest
+    PRIVATE
+    quic_api
+    xquic-static
+    ${SSL_LIB_PATH}
+    ${LIBEVENT_LIB}
+    -lpthread
+    -lstdc++
+    -lm
+)
+endif() # XQC_BUILD_API_TESTS
 
 if(XQC_BUILD_APPS)
 
