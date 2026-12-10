@@ -205,8 +205,8 @@ xqc_h3_connect(xqc_engine_t *engine, const xqc_conn_settings_t *conn_settings,
 {
     xqc_connection_t *conn;
     conn = xqc_client_connect(engine, conn_settings, token, token_len, server_host, no_crypto_flag, 
-                              conn_ssl_config, xqc_h3_alpn[conn_settings->proto_version], peer_addr,
-                              peer_addrlen, user_data);
+                              conn_ssl_config, xqc_h3_alpn[conn_settings->proto_version],
+                              NULL, 0, peer_addr, peer_addrlen, user_data);
     if (!conn) {
         xqc_log(engine->log, XQC_LOG_ERROR, "|xqc_client_connect error|");
         return NULL;
