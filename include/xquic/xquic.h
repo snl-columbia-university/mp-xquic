@@ -467,6 +467,8 @@ typedef enum {
  * @param conn_user_data user_data of connection
  * @param buf packet buffer
  * @param size packet size
+ * @param local_addr local address of the path
+ * @param local_addrlen local address length
  * @param peer_addr peer address
  * @param peer_addrlen peer address length
  * @param conn_user_data user_data of connection
@@ -477,6 +479,7 @@ typedef enum {
  */
 typedef ssize_t (*xqc_socket_write_ex_pt)(uint64_t path_id,
     const unsigned char *buf, size_t size,
+    const struct sockaddr *local_addr, socklen_t local_addrlen,
     const struct sockaddr *peer_addr, socklen_t peer_addrlen,
     void *conn_user_data);
 
@@ -486,6 +489,8 @@ typedef ssize_t (*xqc_socket_write_ex_pt)(uint64_t path_id,
  * @param path_id path identifier
  * @param msg_iov vector of messages
  * @param vlen count of messages
+ * @param local_addr local address of the path
+ * @param local_addrlen local address length
  * @param peer_addr peer address
  * @param peer_addrlen peer address length
  * @param conn_user_data user_data of connection, which was the parameter of xqc_connect set by
@@ -497,6 +502,7 @@ typedef ssize_t (*xqc_socket_write_ex_pt)(uint64_t path_id,
  */
 typedef ssize_t (*xqc_send_mmsg_ex_pt)(uint64_t path_id,
     const struct iovec *msg_iov, unsigned int vlen,
+    const struct sockaddr *local_addr, socklen_t local_addrlen,
     const struct sockaddr *peer_addr, socklen_t peer_addrlen,
     void *conn_user_data);
 

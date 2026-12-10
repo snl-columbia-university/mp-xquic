@@ -90,6 +90,7 @@ static ssize_t write_socket(const unsigned char *buf, size_t size,
 }
 
 static ssize_t write_socket_ex(uint64_t path_id, const unsigned char *buf, size_t size,
+                               const struct sockaddr *local_addr, socklen_t local_addrlen,
                                const struct sockaddr *peer_addr, socklen_t peer_addrlen,
                                void *user_data) {
     printf("[server-quic] write_socket_ex called for path_id %lu to %s:%d\n", path_id, 

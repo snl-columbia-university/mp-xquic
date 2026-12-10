@@ -150,6 +150,7 @@ static ssize_t write_socket(const unsigned char *buf, size_t size,
     return res;
 }
 static ssize_t write_socket_ex(uint64_t path_id, const unsigned char *buf, size_t size,
+                               const struct sockaddr *path_local_addr, socklen_t path_local_addrlen,
                                const struct sockaddr *peer_addr, socklen_t peer_addrlen,
                                void *user_data) 
 { 
@@ -157,9 +158,9 @@ static ssize_t write_socket_ex(uint64_t path_id, const unsigned char *buf, size_
     if (!ep || ep->quic_fd < 0) return XQC_SOCKET_ERROR;
 
     struct sockaddr_in local_addr = {0};
-    socklen_t local_addrlen = 0;
-    xqc_path_get_local_addr(ep->conn, path_id, (struct sockaddr *)&local_addr,
-                            sizeof(local_addr), &local_addrlen);
+    if (path_local_addr && path_local_addrlen >= sizeof(local_addr)) {
+        memcpy(&local_addr, path_local_addr, sizeof(local_addr));
+    }
 
     struct iovec iov = { (void *)buf, size };
     cmsg_pktinfo_t cbuf = {0};
@@ -218,6 +219,7 @@ static ssize_t write_mmsg(const struct iovec *msg_iov, unsigned int vlen,
 }
 static ssize_t write_mmsg_ex(uint64_t path_id,
                              const struct iovec *msg_iov, unsigned int vlen,
+                             const struct sockaddr *path_local_addr, socklen_t path_local_addrlen,
                              const struct sockaddr *peer_addr, socklen_t peer_addrlen,
                              void *user_data) 
 {
@@ -227,9 +229,9 @@ static ssize_t write_mmsg_ex(uint64_t path_id,
     }
 
     struct sockaddr_in local_addr = {0};
-    socklen_t local_addrlen = 0;
-    xqc_path_get_local_addr(ep->conn, path_id, (struct sockaddr *)&local_addr,
-                            sizeof(local_addr), &local_addrlen);
+    if (path_local_addr && path_local_addrlen >= sizeof(local_addr)) {
+        memcpy(&local_addr, path_local_addr, sizeof(local_addr));
+    }
 
     struct mmsghdr msgs[vlen];
     cmsg_pktinfo_t cbufs[vlen];

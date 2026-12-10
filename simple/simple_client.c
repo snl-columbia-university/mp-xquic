@@ -91,6 +91,7 @@ static ssize_t write_socket(const unsigned char *buf, size_t size,
     return sendto(quic_fd, buf, size, 0, peer_addr, peer_addrlen);
 }
 static ssize_t write_socket_ex(uint64_t path_id, const unsigned char *buf, size_t size,
+                               const struct sockaddr *_local_addr, socklen_t _local_addrlen,
                                const struct sockaddr *_peer_addr, socklen_t _peer_addrlen,
                                void *user_data) { 
     quic_ctx_t *ctx = (quic_ctx_t *)user_data;
