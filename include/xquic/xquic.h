@@ -1861,6 +1861,9 @@ xqc_connection_t *xqc_engine_get_conn_by_scid(xqc_engine_t *engine,
  * and might be modified or removed
  * @param conn_ssl_config For handshake
  * @param user_data application data, for connection usage
+ * @param local_addr local address the initial path sends from, NULL if
+ * unspecified
+ * @param local_addrlen length of local_addr, 0 if local_addr is NULL
  * @param peer_addr address of peer
  * @param peer_addrlen length of peer_addr
  * @param alpn Application-Layer-Protocol, MUST NOT be NULL
@@ -1872,6 +1875,7 @@ const xqc_cid_t *xqc_connect(xqc_engine_t *engine,
     const unsigned char *token, unsigned token_len,
     const char *server_host, int no_crypto_flag,
     const xqc_conn_ssl_config_t *conn_ssl_config,
+    const struct sockaddr *local_addr, socklen_t local_addrlen,
     const struct sockaddr *peer_addr, socklen_t peer_addrlen,
     const char *alpn, void *user_data);
 

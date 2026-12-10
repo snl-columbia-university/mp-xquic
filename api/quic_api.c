@@ -364,6 +364,7 @@ static int conn_close_notify(xqc_connection_t *conn, const xqc_cid_t *cid, void 
         ep->path_idx++;
         const xqc_cid_t *cidp = xqc_connect(ep->engine, &ep->ep_conn_settings, NULL, 0, "localhost", 0,
                                             &ep->ep_ssl_config,
+                                            (struct sockaddr*)&ep->local_addrs[0], sizeof(ep->local_addrs[0]),
                                             (struct sockaddr*)&ep->peer_addrs[ep->path_idx], sizeof(ep->peer_addrs[ep->path_idx]),
                                             "raw", ep);
         if (cidp) {
@@ -718,6 +719,7 @@ quic_endpoint_t *quic_client_start(const quic_client_config_t *config) {
 
     const xqc_cid_t *cidp = xqc_connect(ep->engine, &ep->ep_conn_settings, NULL, 0, "localhost", 0,
                                         &ep->ep_ssl_config, 
+                                        (struct sockaddr*)&ep->local_addrs[0], sizeof(ep->local_addrs[0]),
                                         (struct sockaddr*)&ep->peer_addrs[ep->path_idx], sizeof(ep->peer_addrs[ep->path_idx]),
                                         "raw", ep);
     if (!cidp) { free(ep); return NULL; }

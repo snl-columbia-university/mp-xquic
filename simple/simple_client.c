@@ -515,7 +515,7 @@ int main(int argc, char *argv[]) {
 
     // connect to QUIC server, using the first peer address as the initial path
     const xqc_cid_t *cidp = xqc_connect(ctx.engine, &conn_settings, NULL, 0, "localhost", 0,
-                                        &conn_ssl_config, 
+                                        &conn_ssl_config, NULL, 0,
                                         (struct sockaddr*)&ctx.peer_addrs[0], sizeof(ctx.peer_addrs[0]),
                                         "raw", &ctx);
     if (!cidp) { fprintf(stderr, "[client-quic] quic connection failed\n"); return -1; }
