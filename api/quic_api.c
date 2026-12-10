@@ -134,23 +134,6 @@ static void qlog_event_write(qlog_event_importance_t imp, const void *buf,
     }
 }
 
-// QUIC socket helper
-static inline void resolve_path_addrs(quic_endpoint_t *ep, uint64_t path_id, 
-                                      const struct sockaddr *_peer_addr, socklen_t _peer_addrlen,
-                                      struct sockaddr_in **peer_addr, struct sockaddr_in **local_addr, 
-                                      socklen_t *namelen) 
-{
-    if (ep->mode == QUIC_MODE_CLIENT) {
-        *peer_addr = &ep->peer_addrs[(path_id + ep->path_idx) % ep->num_peer_addrs];
-        *local_addr = &ep->local_addrs[(path_id / ep->num_peer_addrs) % ep->num_local_addrs];
-        *namelen = sizeof(struct sockaddr_in);
-    } else {
-        *peer_addr = (struct sockaddr_in *)_peer_addr;
-        *local_addr = &ep->local_addrs[path_id % ep->num_local_addrs];
-        *namelen = _peer_addrlen;
-    }
-}
-
 // QUIC socket callbacks
 static ssize_t write_socket(const unsigned char *buf, size_t size,
                             const struct sockaddr *peer_addr, socklen_t peer_addrlen,
@@ -167,22 +150,23 @@ static ssize_t write_socket(const unsigned char *buf, size_t size,
     return res;
 }
 static ssize_t write_socket_ex(uint64_t path_id, const unsigned char *buf, size_t size,
-                               const struct sockaddr *_peer_addr, socklen_t _peer_addrlen,
+                               const struct sockaddr *peer_addr, socklen_t peer_addrlen,
                                void *user_data) 
 { 
     quic_endpoint_t *ep = (quic_endpoint_t *)user_data;
     if (!ep || ep->quic_fd < 0) return XQC_SOCKET_ERROR;
 
-    struct sockaddr_in *peer_addr, *local_addr;
-    socklen_t namelen;
-    resolve_path_addrs(ep, path_id, _peer_addr, _peer_addrlen, &peer_addr, &local_addr, &namelen);
+    struct sockaddr_in local_addr = {0};
+    socklen_t local_addrlen = 0;
+    xqc_path_get_local_addr(ep->conn, path_id, (struct sockaddr *)&local_addr,
+                            sizeof(local_addr), &local_addrlen);
 
     struct iovec iov = { (void *)buf, size };
     cmsg_pktinfo_t cbuf = {0};
 
     struct msghdr msg = {
         .msg_name       = (void *)peer_addr,
-        .msg_namelen    = namelen,
+        .msg_namelen    = peer_addrlen,
         .msg_iov        = &iov,
         .msg_iovlen     = 1,
         .msg_control    = cbuf.buf,
@@ -193,7 +177,7 @@ static ssize_t write_socket_ex(uint64_t path_id, const unsigned char *buf, size_
     cmsg->cmsg_level = IPPROTO_IP;
     cmsg->cmsg_type  = IP_PKTINFO;
     cmsg->cmsg_len   = CMSG_LEN(sizeof(struct in_pktinfo));
-    ((struct in_pktinfo *)CMSG_DATA(cmsg))->ipi_spec_dst = local_addr->sin_addr;
+    ((struct in_pktinfo *)CMSG_DATA(cmsg))->ipi_spec_dst = local_addr.sin_addr;
     LOG_DEBUG("[%s-quic] write_socket_ex: calling write_socket for path_id %lu\n",
             ep->mode == QUIC_MODE_SERVER ? "server" : "client",
             (unsigned long)path_id);
@@ -234,7 +218,7 @@ static ssize_t write_mmsg(const struct iovec *msg_iov, unsigned int vlen,
 }
 static ssize_t write_mmsg_ex(uint64_t path_id,
                              const struct iovec *msg_iov, unsigned int vlen,
-                             const struct sockaddr *_peer_addr, socklen_t _peer_addrlen,
+                             const struct sockaddr *peer_addr, socklen_t peer_addrlen,
                              void *user_data) 
 {
     quic_endpoint_t *ep = (quic_endpoint_t *)user_data;
@@ -242,9 +226,10 @@ static ssize_t write_mmsg_ex(uint64_t path_id,
         return XQC_SOCKET_ERROR;
     }
 
-    struct sockaddr_in *peer_addr, *local_addr;
-    socklen_t namelen;
-    resolve_path_addrs(ep, path_id, _peer_addr, _peer_addrlen, &peer_addr, &local_addr, &namelen);
+    struct sockaddr_in local_addr = {0};
+    socklen_t local_addrlen = 0;
+    xqc_path_get_local_addr(ep->conn, path_id, (struct sockaddr *)&local_addr,
+                            sizeof(local_addr), &local_addrlen);
 
     struct mmsghdr msgs[vlen];
     cmsg_pktinfo_t cbufs[vlen];
@@ -256,7 +241,7 @@ static ssize_t write_mmsg_ex(uint64_t path_id,
         struct msghdr *hdr = &msgs[i].msg_hdr;
 
         hdr->msg_name       = (void *)peer_addr;
-        hdr->msg_namelen    = namelen;
+        hdr->msg_namelen    = peer_addrlen;
         hdr->msg_iov        = (struct iovec *)&msg_iov[i];
         hdr->msg_iovlen     = 1;
         hdr->msg_control    = cbufs[i].buf;
@@ -266,7 +251,7 @@ static ssize_t write_mmsg_ex(uint64_t path_id,
         cmsg->cmsg_level = IPPROTO_IP;
         cmsg->cmsg_type  = IP_PKTINFO;
         cmsg->cmsg_len   = CMSG_LEN(sizeof(struct in_pktinfo));
-        ((struct in_pktinfo *)CMSG_DATA(cmsg))->ipi_spec_dst = local_addr->sin_addr;
+        ((struct in_pktinfo *)CMSG_DATA(cmsg))->ipi_spec_dst = local_addr.sin_addr;
     }
     
     LOG_DEBUG("[%s-quic] write_mmsg_ex: calling sendmmsg for path_id %lu (batch of %u datagrams)\n",
@@ -377,6 +362,7 @@ static int conn_close_notify(xqc_connection_t *conn, const xqc_cid_t *cid, void 
         ep->path_idx++;
         const xqc_cid_t *cidp = xqc_connect(ep->engine, &ep->ep_conn_settings, NULL, 0, "localhost", 0,
                                             &ep->ep_ssl_config,
+                                            (struct sockaddr*)&ep->local_addrs[0], sizeof(ep->local_addrs[0]),
                                             (struct sockaddr*)&ep->peer_addrs[ep->path_idx], sizeof(ep->peer_addrs[ep->path_idx]),
                                             "raw", ep);
         if (cidp) {
@@ -428,9 +414,20 @@ void ready_to_create_path_notify(const xqc_cid_t *cid, void *user_data) {
     LOG_INFO("[client-multipath] ready to create new path\n");
     while(ep->num_paths < ep->num_local_addrs * ep->num_peer_addrs && ep->num_paths < MAX_PATHS) {
         uint64_t new_path_id = 0;
-        int ret = xqc_conn_create_path(ep->engine, cid, &new_path_id, quic_fec_path_standby(ep, ep->num_paths));
+        int i = ep->num_paths;
+
+        struct sockaddr_in *peer = &ep->peer_addrs[(i + ep->path_idx) % ep->num_peer_addrs];
+        struct sockaddr_in *local = &ep->local_addrs[(i / ep->num_peer_addrs) % ep->num_local_addrs];
+
+        int ret = xqc_conn_create_path(ep->engine, cid, &new_path_id, quic_fec_path_standby(ep, i),
+                                       (struct sockaddr *)local, sizeof(*local),
+                                       (struct sockaddr *)peer, sizeof(*peer));
         if (ret == XQC_OK) {
-            LOG_INFO("[client-multipath] created path %lu\n", new_path_id);
+            char local_ip[INET_ADDRSTRLEN], peer_ip[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, &local->sin_addr, local_ip, sizeof(local_ip));
+            inet_ntop(AF_INET, &peer->sin_addr, peer_ip, sizeof(peer_ip));
+            LOG_INFO("[client-multipath] created path %lu: %s -> %s:%u\n",
+                     new_path_id, local_ip, peer_ip, ntohs(peer->sin_port));
             ep->num_paths++;
         } else {
             LOG_ERROR("[client-multipath] failed to create path for address %d: %d\n", ep->num_paths, ret);
@@ -720,6 +717,7 @@ quic_endpoint_t *quic_client_start(const quic_client_config_t *config) {
 
     const xqc_cid_t *cidp = xqc_connect(ep->engine, &ep->ep_conn_settings, NULL, 0, "localhost", 0,
                                         &ep->ep_ssl_config, 
+                                        (struct sockaddr*)&ep->local_addrs[0], sizeof(ep->local_addrs[0]),
                                         (struct sockaddr*)&ep->peer_addrs[ep->path_idx], sizeof(ep->peer_addrs[ep->path_idx]),
                                         "raw", ep);
     if (!cidp) { free(ep); return NULL; }
@@ -939,8 +937,8 @@ void quic_endpoint_stop(quic_endpoint_t *ep) {
 
     if (ep->engine && ep->conn) {
         xqc_conn_close(ep->engine, &ep->cid);
-        ep->conn = NULL;
         xqc_engine_main_logic(ep->engine);
+        ep->conn = NULL;
     }
 
     if (ep->eb) {

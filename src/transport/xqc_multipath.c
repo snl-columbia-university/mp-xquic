@@ -175,16 +175,26 @@ xqc_generate_path_challenge_data(xqc_connection_t *conn, xqc_path_ctx_t *path)
 }
 
 xqc_int_t
-xqc_path_init(xqc_path_ctx_t *path, xqc_connection_t *conn)
+xqc_path_init(xqc_path_ctx_t *path, xqc_connection_t *conn,
+    const struct sockaddr *local_addr, socklen_t local_addrlen,
+    const struct sockaddr *peer_addr, socklen_t peer_addrlen)
 {
     xqc_int_t ret = XQC_ERROR;
 
-    if (conn->peer_addrlen > 0) {
+    if (peer_addr && peer_addrlen > 0) {
+        xqc_memcpy(path->peer_addr, peer_addr, peer_addrlen);
+        path->peer_addrlen = peer_addrlen;
+
+    } else if (conn->peer_addrlen > 0) {
         xqc_memcpy(path->peer_addr, conn->peer_addr, conn->peer_addrlen);
         path->peer_addrlen = conn->peer_addrlen;
     }
 
-    if (conn->local_addrlen > 0) {
+    if (local_addr && local_addrlen > 0) {
+        xqc_memcpy(path->local_addr, local_addr, local_addrlen);
+        path->local_addrlen = local_addrlen;
+
+    } else if (conn->local_addrlen > 0) {
         xqc_memcpy(path->local_addr, conn->local_addr, conn->local_addrlen);
         path->local_addrlen = conn->local_addrlen;
     }
@@ -427,12 +437,26 @@ xqc_conn_is_current_mp_version_supported(xqc_multipath_version_t mp_version)
 }
 
 xqc_int_t
-xqc_conn_create_path(xqc_engine_t *engine, const xqc_cid_t *scid, uint64_t *new_path_id, int path_status)
+xqc_conn_create_path(xqc_engine_t *engine, const xqc_cid_t *scid,
+    uint64_t *new_path_id, int path_status,
+    const struct sockaddr *local_addr, socklen_t local_addrlen,
+    const struct sockaddr *peer_addr, socklen_t peer_addrlen)
 {
     xqc_connection_t *conn = NULL;
     xqc_path_ctx_t *path = NULL;
     xqc_app_path_status_t ps_inner = XQC_APP_PATH_STATUS_AVAILABLE;
     uint64_t path_id = 0;
+
+    if ((local_addr == NULL) != (local_addrlen == 0)
+        || (peer_addr == NULL) != (peer_addrlen == 0)
+        || local_addrlen > sizeof(struct sockaddr_in6)
+        || peer_addrlen > sizeof(struct sockaddr_in6))
+    {
+        xqc_log(engine->log, XQC_LOG_ERROR,
+                "|invalid path addr|local_len:%d|peer_len:%d|",
+                (int)local_addrlen, (int)peer_addrlen);
+        return -XQC_EPARAM;
+    }
 
     conn = xqc_engine_conns_hash_find(engine, scid, 's');
     if (!conn) {
@@ -464,7 +488,9 @@ xqc_conn_create_path(xqc_engine_t *engine, const xqc_cid_t *scid, uint64_t *new_
         ps_inner = XQC_APP_PATH_STATUS_STANDBY;
     }
 
-    path = xqc_conn_create_path_inner(conn, NULL, NULL, ps_inner, path_id);
+    path = xqc_conn_create_path_inner(conn, NULL, NULL, ps_inner, path_id,
+                                      local_addr, local_addrlen,
+                                      peer_addr, peer_addrlen);
     if (path == NULL) {
         xqc_log(conn->log, XQC_LOG_ERROR, "|xqc_path_create error|%ui|", path_id);
         return -XQC_EMP_CREATE_PATH;
@@ -541,7 +567,8 @@ xqc_conn_init_paths_list(xqc_connection_t *conn)
     conn->conn_initial_path = xqc_conn_create_path_inner(conn,
                                                          &conn->scid_set.user_scid,
                                                          &conn->dcid_set.current_dcid,
-                                                         XQC_APP_PATH_STATUS_AVAILABLE, 0);
+                                                         XQC_APP_PATH_STATUS_AVAILABLE, 0,
+                                                         NULL, 0, NULL, 0);
     if (conn->conn_initial_path == NULL) {
         xqc_log(conn->log, XQC_LOG_ERROR, "|xqc_conn_create_path_inner fail|");
         return -XQC_EMP_CREATE_PATH;
@@ -604,7 +631,9 @@ xqc_conn_find_path_by_scid(xqc_connection_t *conn, xqc_cid_t *scid)
 
 xqc_path_ctx_t *
 xqc_conn_create_path_inner(xqc_connection_t *conn,
-    xqc_cid_t *scid, xqc_cid_t *dcid, xqc_app_path_status_t path_status, uint64_t path_id)
+    xqc_cid_t *scid, xqc_cid_t *dcid, xqc_app_path_status_t path_status, uint64_t path_id,
+    const struct sockaddr *local_addr, socklen_t local_addrlen,
+    const struct sockaddr *peer_addr, socklen_t peer_addrlen)
 {
     xqc_int_t ret = XQC_ERROR;
     xqc_path_ctx_t *path = NULL;
@@ -617,7 +646,8 @@ xqc_conn_create_path_inner(xqc_connection_t *conn,
 
     path->app_path_status = path_status;
 
-    ret = xqc_path_init(path, conn);
+    ret = xqc_path_init(path, conn, local_addr, local_addrlen,
+                        peer_addr, peer_addrlen);
     if (ret != XQC_OK) {
         xqc_log(conn->log, XQC_LOG_ERROR, "|xqc_path_init error|%d|", ret);
         return NULL;
