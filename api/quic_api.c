@@ -272,15 +272,6 @@ static int cert_verify_cb(const unsigned char *certs[], const size_t cert_len[],
 static void save_token_cb(const unsigned char *token, unsigned int token_len, void *user_data) { return; }
 static void save_session_cb(const char *data, size_t data_len, void *user_data) { return; }
 
-// QUIC connection id callback
-static ssize_t cid_generate_cb(const xqc_cid_t *ori_cid, uint8_t *cid_buf,
-                               size_t cid_buflen, void *engine_user_data) {
-    for (size_t i = 0; i < 8 && i < cid_buflen; i++) {
-        cid_buf[i] = (uint8_t)(rand() & 0xFF);
-    }
-    return 8;
-}
-
 // QUIC stream callbacks
 static int stream_create_notify(xqc_stream_t *strm, void *user_data) {
     quic_endpoint_t *ep = (quic_endpoint_t *)xqc_get_conn_user_data_by_stream(strm);
@@ -760,7 +751,6 @@ quic_endpoint_t *quic_server_start(const quic_server_config_t *config) {
 
     xqc_engine_callback_t eng_cb = {
         .set_event_timer = set_event_timer,
-        .cid_generate_cb = cid_generate_cb,
         .log_callbacks = { 
             .xqc_log_write_err = log_write, 
             .xqc_log_write_stat = log_write,
