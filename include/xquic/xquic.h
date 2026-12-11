@@ -970,6 +970,11 @@ typedef struct xqc_fec_params_s {
     xqc_fec_schemes_e       fec_decoder_scheme;
     xqc_flag_t              fec_blk_log_mod;
     xqc_fec_tbl_mode_e      fec_packet_mask_mode;
+    /** RS only: one block per datagram message (k = the message's fragment count, read from the
+     *  datagram id), r = ceil(k * fec_code_rate); fec_max_symbol_num_per_block is the cap on k */
+    xqc_bool_t              fec_dynamic_block;
+    /** with fec_dynamic_block: messages with fewer fragments are sent without FEC (0 = protect every message) */
+    uint32_t                fec_dynamic_min_symbols;
 } xqc_fec_params_t;
 
 /**
@@ -1654,6 +1659,11 @@ typedef struct xqc_conn_stats_s {
 
     uint32_t            fec_recover_pkt_cnt;
     xqc_usec_t          avg_close_time;
+
+    /** dynamic FEC blocks: blocks sent, messages sent without FEC, blocks dropped mid-message */
+    uint32_t            fec_dyn_blocks;
+    uint32_t            fec_dyn_skipped_msgs;
+    uint32_t            fec_dyn_aborted_blks;
 } xqc_conn_stats_t;
 
 typedef struct xqc_conn_qos_stats_s {

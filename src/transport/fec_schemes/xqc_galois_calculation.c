@@ -134,7 +134,7 @@ xqc_concatenate_matrix(unsigned char left_rows, unsigned char right_rows,
 
 
 xqc_int_t
-xqc_gaussian_elimination(unsigned char rows, unsigned char cols,
+xqc_gaussian_elimination(int rows, int cols,
     unsigned char (*output)[2 * XQC_RSM_COL])
 {
     int row_i, col_i, max_row, i, tmp, inv, row_above;
@@ -191,28 +191,40 @@ xqc_invert_matrix(unsigned char rows, unsigned char cols, unsigned char (*output
     }
 
     int id_mt_col, out_mt_col, tmp_mt_col;
-    xqc_int_t ret; 
-    unsigned char identity_matrix[XQC_RSM_COL][XQC_RSM_COL], tmp_matrix[XQC_RSM_COL][2 * XQC_RSM_COL];
+    xqc_int_t ret;
+    /* 48 KB at XQC_RSM_COL 128: on the heap, not the stack */
+    unsigned char (*identity_matrix)[XQC_RSM_COL] = xqc_calloc(XQC_RSM_COL, sizeof(*identity_matrix));
+    unsigned char (*tmp_matrix)[2 * XQC_RSM_COL] = xqc_calloc(XQC_RSM_COL, sizeof(*tmp_matrix));
 
     id_mt_col = out_mt_col = XQC_RSM_COL;
     tmp_mt_col = 2 * XQC_RSM_COL;
 
+    if (identity_matrix == NULL || tmp_matrix == NULL || rows > XQC_RSM_COL) {
+        ret = identity_matrix == NULL || tmp_matrix == NULL ? -XQC_EMALLOC : -XQC_EPARAM;
+        goto end;
+    }
+
     if (xqc_identity_matrix(rows, id_mt_col, identity_matrix) != XQC_OK) {
-        return -XQC_EPARAM;
+        ret = -XQC_EPARAM;
+        goto end;
     }
 
     if (xqc_concatenate_matrix(rows, rows, cols, rows, output, identity_matrix, tmp_matrix) != XQC_OK) {
-        return -XQC_EPARAM;
+        ret = -XQC_EPARAM;
+        goto end;
     }
 
     ret = xqc_gaussian_elimination(rows, rows + cols, tmp_matrix);
     if (ret != XQC_OK) {
-        return ret;
+        goto end;
     }
 
     xqc_submatrix(0, rows, cols, 2 * cols, out_mt_col, tmp_mt_col, &output[0][0], &tmp_matrix[0][0]);
-    
-    return XQC_OK;
+
+end:
+    xqc_free(identity_matrix);
+    xqc_free(tmp_matrix);
+    return ret;
 }
 
 xqc_int_t

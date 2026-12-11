@@ -26,6 +26,12 @@ void quic_fec_init(quic_endpoint_t *ep, const quic_fec_config_t *config, xqc_con
     if (config->block > 0) cs->fec_params.fec_max_symbol_num_per_block = config->block;
     if (config->rate > 0) cs->fec_params.fec_code_rate = config->rate;
     if (config->repairs_on_standby) cs->fec_params.fec_mp_mode = XQC_FEC_MP_USE_STB;
+    if (config->dynamic) {
+        cs->fec_params.fec_dynamic_block = 1;
+        cs->fec_params.fec_dynamic_min_symbols = config->min_frags > 0 ? config->min_frags : 0;
+        /* block is the cap on k; the largest message is 128 fragments (MAX_BATCH_SIZE) */
+        if (config->block <= 0) cs->fec_params.fec_max_symbol_num_per_block = 128;
+    }
 
     /* standby_paths = "3,4,5": path indexes (creation order) to create as standby */
     if (config->standby_paths) {
@@ -37,9 +43,11 @@ void quic_fec_init(quic_endpoint_t *ep, const quic_fec_config_t *config, xqc_con
         }
     }
     ep->fec_on = 1;
-    printf("[fec] %s enabled: scheme=%s block=%d rate=%.3f mp=%s standby_mask=0x%x\n",
+    printf("[fec] %s enabled: scheme=%s block=%d%s rate=%.3f mp=%s standby_mask=0x%x\n",
            ep->mode == QUIC_MODE_CLIENT ? "client" : "server", v,
-           (int)cs->fec_params.fec_max_symbol_num_per_block, cs->fec_params.fec_code_rate,
+           (int)cs->fec_params.fec_max_symbol_num_per_block,
+           cs->fec_params.fec_dynamic_block ? " (dynamic: k = message, this is the cap)" : "",
+           cs->fec_params.fec_code_rate,
            cs->fec_params.fec_mp_mode == XQC_FEC_MP_USE_STB ? "standby-path" : "default",
            ep->fec_standby_mask);
 #else
@@ -53,9 +61,11 @@ void quic_fec_init(quic_endpoint_t *ep, const quic_fec_config_t *config, xqc_con
 void quic_fec_stop(quic_endpoint_t *ep) {
     if (!ep->fec_on || !ep->engine || !ep->conn) return;
     xqc_conn_stats_t st = xqc_conn_get_stats(ep->engine, &ep->cid);
-    printf("[fec] %s stats: send_count %u lost_count %u lost_dgram %u send_fec %u fec_recovered %u enable_fec %u\n",
+    printf("[fec] %s stats: send_count %u lost_count %u lost_dgram %u send_fec %u fec_recovered %u enable_fec %u"
+           " dyn_blocks %u dyn_skipped_msgs %u dyn_aborted %u\n",
            ep->mode == QUIC_MODE_CLIENT ? "client" : "server", st.send_count, st.lost_count,
-           st.lost_dgram_count, st.send_fec_cnt, st.fec_recover_pkt_cnt, (unsigned)st.enable_fec);
+           st.lost_dgram_count, st.send_fec_cnt, st.fec_recover_pkt_cnt, (unsigned)st.enable_fec,
+           st.fec_dyn_blocks, st.fec_dyn_skipped_msgs, st.fec_dyn_aborted_blks);
     fflush(stdout);
 }
 

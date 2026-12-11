@@ -2246,10 +2246,10 @@ xqc_parse_symbol_number(uint64_t payload_id)
 xqc_int_t
 xqc_process_sid_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in)
 {
-    uint64_t src_payload_id, symbol_idx, block_id;
+    uint64_t src_payload_id, symbol_idx, block_id, block_k;
     xqc_int_t  ret, remain_frame_len, symbol_size;
 
-    ret = xqc_parse_sid_frame(conn, packet_in, &src_payload_id, &symbol_size);
+    ret = xqc_parse_sid_frame(conn, packet_in, &src_payload_id, &symbol_size, &block_k);
     if (ret != XQC_OK) {
         xqc_log(conn->log, XQC_LOG_ERROR, "|quic_fec|xqc_parse_sid_frame err|ret:%d|", ret);
         return -XQC_EFEC_SYMBOL_ERROR;
@@ -2265,8 +2265,12 @@ xqc_process_sid_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in)
 
     block_id = xqc_parse_block_number(src_payload_id);
     symbol_idx = xqc_parse_symbol_number(src_payload_id);
+    if (block_k > XQC_FEC_MAX_SYMBOL_NUM_PBLOCK || symbol_idx >= block_k) {
+        /* not a usable block size: fall back to the repair key length / the peer's fixed size */
+        block_k = 0;
+    }
     // update buffered symbols according to received symbol.
-    ret = xqc_process_src_symbol(conn, block_id, symbol_idx, packet_in->decode_payload, symbol_size);
+    ret = xqc_process_src_symbol(conn, block_id, symbol_idx, packet_in->decode_payload, symbol_size, (xqc_int_t)block_k);
     if (ret != XQC_OK) {
         if (ret == -XQC_EFEC_TOLERABLE_ERROR) {
             return XQC_OK;
@@ -2327,7 +2331,7 @@ xqc_process_repair_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in)
             }
 
         } else {
-            xqc_int_t max_src_symbol_num = conn->remote_settings.fec_max_symbols_num;
+            xqc_int_t max_src_symbol_num = xqc_fec_recv_blk_k(conn, tmp_rpr_syb.block_id);
             xqc_int_t recv_rpr_num = xqc_cnt_rpr_symbols_num(conn->fec_ctl, tmp_rpr_syb.block_id);
             xqc_int_t recv_src_num = xqc_cnt_src_symbols_num(conn->fec_ctl, tmp_rpr_syb.block_id);
             if (recv_rpr_num + recv_src_num < max_src_symbol_num && recv_src_num > 0) {

@@ -612,7 +612,7 @@ xqc_try_process_fec_decode(xqc_connection_t *conn, xqc_int_t block_id)
     xqc_list_head_t *pos, *next;
     xqc_fec_schemes_e fec_scheme;
 
-    max_src_symbol_num = conn->remote_settings.fec_max_symbols_num;
+    max_src_symbol_num = xqc_fec_recv_blk_k(conn, block_id);
     fec_scheme = conn->conn_settings.fec_params.fec_decoder_scheme;
     recv_src_num = xqc_cnt_src_symbols_num(conn->fec_ctl, block_id);
     recv_rpr_num = xqc_cnt_rpr_symbols_num(conn->fec_ctl, block_id);
@@ -715,8 +715,8 @@ ssize_t
 xqc_gen_sid_frame(xqc_connection_t *conn, xqc_packet_out_t *packet_out)
 {
     size_t                   dst_buf_len = packet_out->po_reserved_size;
-    uint64_t                 flow_id = 0, src_payload_id = 0, frame_type = 0xfec5;
-    unsigned                 need, frame_type_bits, flow_id_bits, src_payload_id_bits;
+    uint64_t                 flow_id = 0, src_payload_id = 0, frame_type = 0xfec5, block_k;
+    unsigned                 need, frame_type_bits, flow_id_bits, src_payload_id_bits, block_k_bits;
     xqc_int_t                ret = 0;
     unsigned char           *dst_buf = packet_out->po_buf + packet_out->po_used_size;
     const unsigned char     *begin = dst_buf, *end = dst_buf + dst_buf_len;
@@ -732,13 +732,18 @@ xqc_gen_sid_frame(xqc_connection_t *conn, xqc_packet_out_t *packet_out)
         xqc_log(conn->log, XQC_LOG_ERROR, "|generate source payload id error.");
         return -XQC_EFEC_SYMBOL_ERROR;
     }
+    /* source symbols in this block, so the receiver knows k even if no repair arrives (dynamic blocks) */
+    block_k = xqc_fec_send_blk_k(conn, packet_out->po_stream_fec_blk_mode);
+
     frame_type_bits = xqc_vint_get_2bit(frame_type);
     flow_id_bits = xqc_vint_get_2bit(flow_id);
     src_payload_id_bits = xqc_vint_get_2bit(src_payload_id);
+    block_k_bits = xqc_vint_get_2bit(block_k);
 
     need = xqc_vint_len(frame_type_bits)           /* type: 0xfec5 */
            + xqc_vint_len(flow_id_bits)
-           + xqc_vint_len(src_payload_id_bits);    /* Explicit Source Payload ID */
+           + xqc_vint_len(src_payload_id_bits)     /* Explicit Source Payload ID */
+           + xqc_vint_len(block_k_bits);           /* source symbols in the block */
 
     if (dst_buf + need > end) {
         xqc_log(conn->log, XQC_LOG_ERROR, "|data length exceed packetout buffer.");
@@ -754,12 +759,16 @@ xqc_gen_sid_frame(xqc_connection_t *conn, xqc_packet_out_t *packet_out)
     xqc_vint_write(dst_buf, src_payload_id, src_payload_id_bits, xqc_vint_len(src_payload_id_bits));
     dst_buf += xqc_vint_len(src_payload_id_bits);
 
+    xqc_vint_write(dst_buf, block_k, block_k_bits, xqc_vint_len(block_k_bits));
+    dst_buf += xqc_vint_len(block_k_bits);
+
     packet_out->po_frame_types |= XQC_FRAME_BIT_SID;
     return dst_buf - begin;
 }
 
 xqc_int_t
-xqc_parse_sid_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in, uint64_t *src_payload_id, xqc_int_t *symbol_size)
+xqc_parse_sid_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in, uint64_t *src_payload_id, xqc_int_t *symbol_size,
+    uint64_t *block_k)
 {
     int                     vlen;
     uint64_t                frame_type, flow_id;
@@ -767,7 +776,7 @@ xqc_parse_sid_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in, uint64_t
     unsigned char          *p = packet_in->pos, *tmp_payload_p;
     const unsigned char    *end = packet_in->last;
 
-    ret = *symbol_size = *src_payload_id = 0;
+    ret = *symbol_size = *src_payload_id = *block_k = 0;
     remain_frame_len = packet_in->last - packet_in->pos;
 
     vlen = xqc_vint_read(p, end, &frame_type);
@@ -784,6 +793,12 @@ xqc_parse_sid_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in, uint64_t
     p += vlen;
 
     vlen = xqc_vint_read(p, end, src_payload_id);
+    if (vlen < 0) {
+        return -XQC_EVINTREAD;
+    }
+    p += vlen;
+
+    vlen = xqc_vint_read(p, end, block_k);
     if (vlen < 0) {
         return -XQC_EVINTREAD;
     }
@@ -844,7 +859,7 @@ xqc_gen_repair_frame(xqc_connection_t *conn, xqc_packet_out_t *packet_out, xqc_i
         return ret;
     }
 
-    dst_buf_len = xqc_get_po_remained_size_with_ack_spc(packet_out) + XQC_FEC_SPACE;
+    dst_buf_len = xqc_get_po_remained_size_with_ack_spc(packet_out) + xqc_fec_space(conn);
     dst_buf = packet_out->po_buf + packet_out->po_used_size;
     begin = dst_buf; end = dst_buf + dst_buf_len;
 

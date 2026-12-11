@@ -24,13 +24,15 @@
 #define XQC_FEC_MAX_SYMBOL_PAYLOAD_ID   0xffffffff - XQC_FEC_MAX_SYMBOL_NUM_TOTAL
 #define XQC_FEC_MAX_BLOCK_NUM           0x00ffffff
 #define XQC_FEC_MAX_SYMBOL_NUM          0x000000ff
-#define XQC_FEC_MAX_SYMBOL_NUM_PBLOCK   48          /* 2^XQC_FEC_ELE_BIT_SIZE_DEFAULT */
+#define XQC_FEC_MAX_SYMBOL_NUM_PBLOCK   128         /* source symbols per block; RS needs source + repair <= 255 in GF(2^8) */
+#define XQC_FEC_MAX_PM_SYMBOL_NUM       48          /* packet-mask code: source symbols per block (XQC_MAX_MASK_SIZE) */
 #define XQC_FEC_CODE_RATE_DEFAULT       0.95
-#define XQC_REPAIR_LEN                  10         /* (1-XQC_FEC_CODE_RATE_DEFAULT) * XQC_FEC_MAX_SYMBOL_NUM_PBLOCK */
+#define XQC_REPAIR_LEN                  64         /* repair symbols per block */
 #define XQC_BLOCK_MODE_LEN              5
 #define XQC_FEC_FIN_RING                4096   /* finished block ids remembered by the decoder */
-#define XQC_SYMBOL_CACHE_LEN            96
-#define XQC_MAX_RPR_KEY_SIZE            10
+#define XQC_SYMBOL_CACHE_LEN            384    /* received symbols kept: 3 blocks of the largest size */
+#define XQC_MAX_RPR_KEY_SIZE            128    /* an RS repair key holds one coefficient per source symbol */
+#define XQC_RS_BASE_KEY_SIZE            10     /* key size XQC_FEC_SPACE was sized for */
 #define XQC_MAX_SYMBOL_SIZE             XQC_MAX_PACKET_OUT_SIZE + XQC_ACK_SPACE - XQC_FEC_SPACE
 #define XQC_MAX_PM_SIZE                 288
 
@@ -41,6 +43,25 @@ typedef struct xqc_fec_object_s {
     unsigned char               *payload;
 } xqc_fec_object_t;
 
+/* which symbols of a block were received: bit i = source symbol i, bit k + j = repair symbol j */
+typedef struct xqc_fec_symbol_flag_s {
+    uint64_t                     bits[(XQC_FEC_MAX_SYMBOL_NUM_TOTAL + 63) / 64];
+} xqc_fec_symbol_flag_t;
+
+static inline void
+xqc_fec_symbol_flag_set(xqc_fec_symbol_flag_t *flag, xqc_int_t i)
+{
+    if (i >= 0 && i < XQC_FEC_MAX_SYMBOL_NUM_TOTAL) {
+        flag->bits[i / 64] |= (uint64_t)1 << (i % 64);
+    }
+}
+
+static inline xqc_bool_t
+xqc_fec_symbol_flag_test(const xqc_fec_symbol_flag_t *flag, xqc_int_t i)
+{
+    return i >= 0 && i < XQC_FEC_MAX_SYMBOL_NUM_TOTAL && ((flag->bits[i / 64] >> (i % 64)) & 1);
+}
+
 // FEC 2.0 params
 
 typedef struct xqc_fec_src_syb_s {
@@ -49,6 +70,7 @@ typedef struct xqc_fec_src_syb_s {
     xqc_list_head_t              fec_list;
     xqc_int_t                    block_id;
     xqc_int_t                    symbol_idx;
+    xqc_int_t                    block_k;           /* source symbols in this block, from the SID frame */
     xqc_stream_id_t              stream_id;
 } xqc_fec_src_syb_t;
 
@@ -108,6 +130,14 @@ typedef struct xqc_fec_ctl_s {
     uint32_t                     fec_send_symbol_num[XQC_BLOCK_MODE_LEN];           /* src symbols number for current fec process */
     xqc_fec_object_t             fec_send_repair_key[XQC_BLOCK_MODE_LEN][XQC_REPAIR_LEN];
     xqc_fec_object_t             fec_send_repair_symbols_buff[XQC_BLOCK_MODE_LEN][XQC_REPAIR_LEN];
+    /* dynamic block (fec_dynamic_block): k and message id of the block being sent, 0 = no block open */
+    uint32_t                     fec_send_blk_k[XQC_BLOCK_MODE_LEN];
+    uint64_t                     fec_send_blk_msg[XQC_BLOCK_MODE_LEN];
+    uint32_t                     fec_dyn_blocks;            /* blocks sent */
+    uint32_t                     fec_dyn_skipped_msgs;      /* messages sent without FEC (too small / too large) */
+    uint32_t                     fec_dyn_aborted_blks;      /* blocks dropped because a fragment never reached the queue */
+    /* RS repair rows per k (XQC_REPAIR_LEN x XQC_RSM_COL each), built on first use */
+    unsigned char               *fec_rs_repair_rows[XQC_FEC_MAX_SYMBOL_NUM_PBLOCK + 1];
     uint8_t                      fec_send_decode_matrix[XQC_BLOCK_MODE_LEN][XQC_REPAIR_LEN][XQC_MAX_RPR_KEY_SIZE];
     unsigned char                decode_matrix[2 * XQC_RSM_COL][XQC_RSM_COL];
 
@@ -173,8 +203,9 @@ void xqc_set_object_value(xqc_fec_object_t *object, xqc_int_t is_valid,
 
 void xqc_init_object_value(xqc_fec_object_t *object);
 
+/* block_k: the block's source symbol count from the SID frame, 0 = unknown */
 xqc_int_t xqc_process_src_symbol(xqc_connection_t *conn, uint64_t block_id, uint64_t symbol_idx,
-    unsigned char *symbol, xqc_int_t symbol_size);
+    unsigned char *symbol, xqc_int_t symbol_size, xqc_int_t block_k);
 
 xqc_int_t xqc_process_rpr_symbol(xqc_connection_t *conn, xqc_fec_rpr_syb_t *tmp_rpr_symbol);
 
@@ -188,14 +219,25 @@ xqc_int_t xqc_cnt_src_symbols_num(xqc_fec_ctl_t *fec_ctl, uint64_t block_id);
 
 xqc_int_t xqc_cnt_rpr_symbols_num(xqc_fec_ctl_t *fec_ctl, uint64_t block_id);
 
-xqc_int_t xqc_get_symbol_flag(xqc_connection_t *conn, uint64_t block_id);
+void xqc_get_symbol_flag(xqc_connection_t *conn, uint64_t block_id, xqc_fec_symbol_flag_t *flag);
+
+/* source symbols in a received block: k from its SID frames, else the RS repair key length,
+ * else the peer's fixed block size */
+xqc_int_t xqc_fec_recv_blk_k(xqc_connection_t *conn, uint64_t block_id);
+
+/* k of the block currently being sent: the dynamic block's k, else the fixed block size */
+xqc_int_t xqc_fec_send_blk_k(xqc_connection_t *conn, uint8_t bm_idx);
+
+/* bytes reserved per FEC-protected packet: XQC_FEC_SPACE, plus room for an RS repair key longer than
+ * XQC_RS_BASE_KEY_SIZE (the repair frame carries one key byte per source symbol) */
+size_t xqc_fec_space(xqc_connection_t *conn);
 
 xqc_fec_src_syb_t *xqc_build_src_symbol(xqc_connection_t *conn, uint64_t block_id, uint64_t symbol_idx,
-    unsigned char *symbol, xqc_int_t symbol_size);
+    unsigned char *symbol, xqc_int_t symbol_size, xqc_int_t block_k);
 
 xqc_int_t xqc_insert_src_symbol_by_seq(xqc_connection_t *conn, xqc_list_head_t *symbol_list, 
     uint64_t block_id, uint64_t symbol_idx, xqc_int_t *blk_output,
-    unsigned char *symbol, xqc_int_t symbol_size);
+    unsigned char *symbol, xqc_int_t symbol_size, xqc_int_t block_k);
 
 xqc_int_t xqc_insert_rpr_symbol_by_seq(xqc_connection_t *conn, xqc_list_head_t *symbol_list, 
     xqc_fec_rpr_syb_t *tmp_rpr_symbol, xqc_int_t *blk_output, xqc_fec_rpr_syb_t **rpr_symbol);

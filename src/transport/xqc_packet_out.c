@@ -218,7 +218,7 @@ xqc_packet_out_get(xqc_send_queue_t *send_queue)
 return_po:
     reserved_size = 0;
     if (send_queue->sndq_conn->conn_settings.fec_params.fec_encoder_scheme) {
-        reserved_size += XQC_FEC_SPACE;
+        reserved_size += xqc_fec_space(send_queue->sndq_conn);
     }
     packet_out->po_reserved_size = reserved_size;
     return packet_out;

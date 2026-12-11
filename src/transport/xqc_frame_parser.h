@@ -160,7 +160,9 @@ xqc_int_t xqc_parse_path_status_frame(xqc_packet_in_t *packet_in,
 
 ssize_t xqc_gen_sid_frame(xqc_connection_t *conn, xqc_packet_out_t *packet_out);
 
-xqc_int_t xqc_parse_sid_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in, uint64_t *src_payload_id, xqc_int_t *symbol_size);
+/* block_k: source symbols in the block, carried after the payload id */
+xqc_int_t xqc_parse_sid_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in, uint64_t *src_payload_id, xqc_int_t *symbol_size,
+    uint64_t *block_k);
 
 xqc_int_t xqc_gen_repair_frame(xqc_connection_t *conn, xqc_packet_out_t *packet_out, xqc_int_t fss_esi,
     xqc_int_t repair_idx, uint8_t bm_idx);

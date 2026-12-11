@@ -178,7 +178,8 @@ xqc_concatenate_matrix(unsigned char left_rows, unsigned char right_rows,
     unsigned char (*output)[2 * XQC_RSM_COL]);
 
 
-xqc_int_t xqc_gaussian_elimination(unsigned char rows, unsigned char cols,
+/* int sizes: cols is rows + cols of the matrix being inverted, up to 2 * XQC_RSM_COL = 256 */
+xqc_int_t xqc_gaussian_elimination(int rows, int cols,
     unsigned char (*output)[2 * XQC_RSM_COL]);
 
 xqc_int_t xqc_invert_matrix(unsigned char rows, unsigned char cols, unsigned char (*output)[XQC_RSM_COL]);

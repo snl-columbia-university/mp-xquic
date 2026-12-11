@@ -290,6 +290,8 @@ xqc_server_set_conn_settings(xqc_engine_t *engine, const xqc_conn_settings_t *se
         if (settings->fec_params.fec_mp_mode) {
             engine->default_conn_settings.fec_params.fec_mp_mode = settings->fec_params.fec_mp_mode;
         }
+        engine->default_conn_settings.fec_params.fec_dynamic_block = settings->fec_params.fec_dynamic_block;
+        engine->default_conn_settings.fec_params.fec_dynamic_min_symbols = settings->fec_params.fec_dynamic_min_symbols;
         if (settings->fec_level) {
             engine->default_conn_settings.fec_level = settings->fec_level;
         }
@@ -857,6 +859,10 @@ xqc_conn_create(xqc_engine_t *engine, xqc_cid_t *dcid, xqc_cid_t *scid,
         }
         if (xc->conn_settings.fec_params.fec_mp_mode == 0) {
             xc->conn_settings.fec_params.fec_mp_mode = engine->default_conn_settings.fec_params.fec_mp_mode;
+        }
+        if (xc->conn_settings.fec_params.fec_dynamic_block == 0) {
+            xc->conn_settings.fec_params.fec_dynamic_block = engine->default_conn_settings.fec_params.fec_dynamic_block;
+            xc->conn_settings.fec_params.fec_dynamic_min_symbols = engine->default_conn_settings.fec_params.fec_dynamic_min_symbols;
         }
         if (xc->conn_settings.fec_level == 0) {
             xc->conn_settings.fec_level = engine->default_conn_settings.fec_level;
@@ -3784,6 +3790,9 @@ xqc_conn_get_stats_internal(xqc_connection_t *conn, xqc_conn_stats_t *conn_stats
     if (conn->fec_ctl) {
         conn_stats->send_fec_cnt = conn->fec_ctl->fec_send_repair_num_total;
         conn_stats->fec_recover_pkt_cnt = conn->fec_ctl->fec_recover_pkt_cnt;
+        conn_stats->fec_dyn_blocks = conn->fec_ctl->fec_dyn_blocks;
+        conn_stats->fec_dyn_skipped_msgs = conn->fec_ctl->fec_dyn_skipped_msgs;
+        conn_stats->fec_dyn_aborted_blks = conn->fec_ctl->fec_dyn_aborted_blks;
     }
 
 

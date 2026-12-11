@@ -367,6 +367,63 @@ xqc_check_fec_params(xqc_connection_t *conn, xqc_int_t src_symbol_num, xqc_int_t
     return XQC_OK;
 }
 
+/* Dynamic block: one RS block per datagram message. Decides whether this packet starts the message's block,
+ * continues it, or goes out unprotected. Returns XQC_OK to protect the packet. */
+static xqc_int_t
+xqc_fec_dynamic_block_step(xqc_connection_t *conn, xqc_packet_out_t *packet_out, uint8_t bm)
+{
+    xqc_fec_ctl_t  *fec_ctl = conn->fec_ctl;
+    uint64_t        dgram_id = packet_out->po_dgram_id;
+    /* datagram id layout set by the app (pack_dgram_id in api/quic_api.h):
+     * msg_id << 48 | frag_idx << 40 | max_frag_idx << 32 | header_id << 16 */
+    uint64_t        msg_id = dgram_id >> 48;
+    uint32_t        frag_idx = (dgram_id >> 40) & 0xff;
+    uint32_t        frag_num = ((dgram_id >> 32) & 0xff) + 1;
+    uint32_t        k, r, cap, min;
+    float           rate = conn->conn_settings.fec_params.fec_code_rate;
+
+    if (!(packet_out->po_frame_types & XQC_FRAME_BIT_DATAGRAM)) {
+        return -XQC_EFEC_NOT_SUPPORT_FEC;
+    }
+
+    if (fec_ctl->fec_send_symbol_num[bm] > 0) {
+        if (msg_id == fec_ctl->fec_send_blk_msg[bm] && frag_idx == fec_ctl->fec_send_symbol_num[bm]) {
+            return XQC_OK;     /* next fragment of the open block */
+        }
+        /* a fragment of the open block never reached the send queue (e.g. refused): drop the block, no repairs */
+        fec_ctl->fec_dyn_aborted_blks++;
+        xqc_log(conn->log, XQC_LOG_WARN, "|quic_fec|dynamic block aborted|msg:%ui|have:%ud|k:%ud|next msg:%ui|frag:%ud|",
+                fec_ctl->fec_send_blk_msg[bm], fec_ctl->fec_send_symbol_num[bm], fec_ctl->fec_send_blk_k[bm],
+                msg_id, frag_idx);
+        xqc_fec_ctl_init_send_params(conn, bm);
+    }
+
+    if (frag_idx != 0) {
+        return -XQC_EFEC_NOT_SUPPORT_FEC;    /* rest of a message that was skipped or whose block was dropped */
+    }
+
+    cap = xqc_min(XQC_FEC_MAX_SYMBOL_NUM_PBLOCK, conn->conn_settings.fec_params.fec_max_symbol_num_per_block);
+    min = xqc_max(1, conn->conn_settings.fec_params.fec_dynamic_min_symbols);
+    if (frag_num < min || frag_num > cap) {
+        fec_ctl->fec_dyn_skipped_msgs++;
+        return -XQC_EFEC_NOT_SUPPORT_FEC;
+    }
+
+    /* k = the whole message; r = ceil(k * rate), at least 1 and at most k */
+    k = frag_num;
+    r = rate > 0 ? (uint32_t)(k * rate + 0.999) : 1;
+    r = xqc_max(1, xqc_min(r, xqc_min(k, XQC_REPAIR_LEN)));
+    if (xqc_reed_solomon_set_block(conn, bm, k, r) != XQC_OK) {
+        fec_ctl->fec_dyn_skipped_msgs++;
+        return -XQC_EFEC_NOT_SUPPORT_FEC;
+    }
+    fec_ctl->fec_send_required_repair_num[bm] = r;
+    fec_ctl->fec_send_blk_k[bm] = k;
+    fec_ctl->fec_send_blk_msg[bm] = msg_id;
+    fec_ctl->fec_dyn_blocks++;
+    return XQC_OK;
+}
+
 /* process fec protected packet with stream mode */
 xqc_int_t
 xqc_process_fec_protected_packet(xqc_connection_t *conn, xqc_packet_out_t *packet_out)
@@ -379,9 +436,14 @@ xqc_process_fec_protected_packet(xqc_connection_t *conn, xqc_packet_out_t *packe
     header_len = packet_out->po_payload - packet_out->po_buf;
     payload_len = packet_out->po_used_size - header_len;
     fec_bm_mode = packet_out->po_stream_fec_blk_mode;
-    max_src_symbol_num = xqc_get_fec_blk_size(conn, fec_bm_mode);
-    repair_symbol_num = conn->fec_ctl->fec_send_required_repair_num[fec_bm_mode];
     encoder_scheme = conn->conn_settings.fec_params.fec_encoder_scheme;
+    if (conn->conn_settings.fec_params.fec_dynamic_block && encoder_scheme == XQC_REED_SOLOMON_CODE
+        && xqc_fec_dynamic_block_step(conn, packet_out, fec_bm_mode) != XQC_OK)
+    {
+        return XQC_OK;     /* sent without FEC */
+    }
+    max_src_symbol_num = xqc_fec_send_blk_k(conn, fec_bm_mode);
+    repair_symbol_num = conn->fec_ctl->fec_send_required_repair_num[fec_bm_mode];
 
     ret = xqc_check_fec_params(conn, max_src_symbol_num, repair_symbol_num, conn->conn_settings.fec_params.fec_max_window_size, payload_len);
     if (ret != XQC_OK) {
@@ -460,7 +522,7 @@ xqc_process_fec_protected_packet_moq(xqc_stream_t *stream)
     max_src_symbol_num = stream->stream_fec_ctl.stream_fec_syb_num;
     repair_symbol_num = conn->fec_ctl->fec_send_required_repair_num[fec_bm_mode];
 
-    ret = xqc_check_fec_params(conn, xqc_min(max_src_symbol_num, XQC_FEC_MAX_SYMBOL_NUM_PBLOCK), repair_symbol_num, conn->conn_settings.fec_params.fec_max_window_size, 0);
+    ret = xqc_check_fec_params(conn, xqc_min(max_src_symbol_num, XQC_FEC_MAX_PM_SYMBOL_NUM), repair_symbol_num, conn->conn_settings.fec_params.fec_max_window_size, 0);
     if (ret != XQC_OK) {
         xqc_log(conn->log, XQC_LOG_ERROR, "|quic_fec|xqc_is_fec_params_valid|fec params invalid|");
         return -XQC_EFEC_SYMBOL_ERROR;
@@ -492,8 +554,8 @@ xqc_process_fec_protected_packet_moq(xqc_stream_t *stream)
         }
 
         conn->fec_ctl->fec_send_symbol_num[fec_bm_mode] += 1;
-        /* if source symbols number GT max symbol number(48), generate repair packets in ahead */
-        if (conn->fec_ctl->fec_send_symbol_num[fec_bm_mode] == XQC_FEC_MAX_SYMBOL_NUM_PBLOCK) {
+        /* if source symbols number GT max packet-mask symbol number (48), generate repair packets in ahead */
+        if (conn->fec_ctl->fec_send_symbol_num[fec_bm_mode] == XQC_FEC_MAX_PM_SYMBOL_NUM) {
             ret = xqc_send_repair_packets(conn, XQC_PACKET_MASK_CODE, (&conn->conn_send_queue->sndq_send_packets)->prev, 0);
             if (ret != XQC_OK) {
                 xqc_log(conn->log, XQC_LOG_ERROR, "|quic_fec|xqc_send_repair_packets error: %d|", ret);
@@ -503,7 +565,7 @@ xqc_process_fec_protected_packet_moq(xqc_stream_t *stream)
             stream->stream_stats.fec_send_rpr_cnt += repair_symbol_num;
 
             xqc_fec_ctl_init_send_params(conn, 0);
-            stream->stream_fec_ctl.stream_fec_syb_num -= XQC_FEC_MAX_SYMBOL_NUM_PBLOCK;
+            stream->stream_fec_ctl.stream_fec_syb_num -= XQC_FEC_MAX_PM_SYMBOL_NUM;
             if (stream->stream_fec_ctl.stream_fec_syb_num != 0) {
                 xqc_fec_on_stream_size_changed(stream);
                 repair_symbol_num = conn->fec_ctl->fec_send_required_repair_num[fec_bm_mode];
@@ -627,6 +689,12 @@ xqc_fec_ctl_destroy(xqc_fec_ctl_t *fec_ctl)
     xqc_list_head_t *pos, *next;
 
     fec_ctl->fec_flow_id = 0;
+    for (i = 0; i <= XQC_FEC_MAX_SYMBOL_NUM_PBLOCK; i++) {
+        if (fec_ctl->fec_rs_repair_rows[i] != NULL) {
+            xqc_free(fec_ctl->fec_rs_repair_rows[i]);
+            fec_ctl->fec_rs_repair_rows[i] = NULL;
+        }
+    }
     for (i = 0; i < XQC_REPAIR_LEN; i++) {
         if (fec_ctl->fec_gen_repair_symbols_buff[i].payload != NULL) {
             xqc_free(fec_ctl->fec_gen_repair_symbols_buff[i].payload);
@@ -726,6 +794,7 @@ xqc_fec_ctl_init_send_params(xqc_connection_t *conn, uint8_t bm_idx)
 
     symbol_size = key_size = 0;
     fec_ctl->fec_send_symbol_num[bm_idx] = 0;
+    fec_ctl->fec_send_blk_k[bm_idx] = 0;       /* dynamic block closed */
 
     for (i = 0 ; i < XQC_REPAIR_LEN; i++) {
         if (conn->conn_settings.fec_params.fec_encoder_scheme != XQC_REED_SOLOMON_CODE) {
@@ -781,6 +850,7 @@ xqc_init_src_symbol_value(xqc_fec_src_syb_t *symbol)
 {
     symbol->block_id = 0;
     symbol->symbol_idx = 0;
+    symbol->block_k = 0;
     xqc_memset(symbol->payload, 0, xqc_min(XQC_MAX_SYMBOL_SIZE, symbol->payload_size));
     symbol->payload_size = 0;
 }
@@ -954,7 +1024,7 @@ end:
 xqc_int_t
 xqc_insert_src_symbol_by_seq(xqc_connection_t *conn, xqc_list_head_t *symbol_list, 
     uint64_t block_id, uint64_t symbol_idx, xqc_int_t *blk_output,
-    unsigned char *symbol, xqc_int_t symbol_size)
+    unsigned char *symbol, xqc_int_t symbol_size, xqc_int_t block_k)
 {
     xqc_list_head_t *pos, *next;
     xqc_int_t        ret, blk_num_flag;
@@ -983,7 +1053,7 @@ xqc_insert_src_symbol_by_seq(xqc_connection_t *conn, xqc_list_head_t *symbol_lis
     }
 
     // push into src symbol list;
-    src_symbol = xqc_build_src_symbol(conn, block_id, symbol_idx, symbol, symbol_size);
+    src_symbol = xqc_build_src_symbol(conn, block_id, symbol_idx, symbol, symbol_size, block_k);
     if (src_symbol == NULL) {
         xqc_log(conn->log, XQC_LOG_DEBUG, "|quic_fec|build source symbol error|block_id:%d|symbol_idx:%d|symbol_size:%d", block_id, symbol_idx, symbol_size);
         return -XQC_EMALLOC;
@@ -1205,7 +1275,7 @@ xqc_update_rpr_symbol_mask_on_rpr(xqc_list_head_t *head, xqc_fec_rpr_syb_t *rpr_
 
 xqc_fec_src_syb_t *
 xqc_build_src_symbol(xqc_connection_t *conn, uint64_t block_id, uint64_t symbol_idx,
-    unsigned char *symbol, xqc_int_t symbol_size)
+    unsigned char *symbol, xqc_int_t symbol_size, xqc_int_t block_k)
 {
     xqc_int_t is_repair_symbol = 0, ret;
     xqc_list_head_t *fec_free_src_list;
@@ -1223,6 +1293,7 @@ xqc_build_src_symbol(xqc_connection_t *conn, uint64_t block_id, uint64_t symbol_
     }
     src_symbol->block_id = block_id;
     src_symbol->symbol_idx = symbol_idx;
+    src_symbol->block_k = block_k;
     xqc_memcpy(src_symbol->payload, symbol, symbol_size);
     src_symbol->payload_size = symbol_size;
     xqc_init_list_head(&src_symbol->fec_list);
@@ -1319,7 +1390,7 @@ xqc_if_rpr_blk_exists(xqc_fec_ctl_t *fec_ctl, uint64_t block_id)
 
 xqc_int_t
 xqc_process_src_symbol(xqc_connection_t *conn, uint64_t block_id, uint64_t symbol_idx,
-    unsigned char *symbol, xqc_int_t symbol_size)
+    unsigned char *symbol, xqc_int_t symbol_size, xqc_int_t block_k)
 {
     xqc_int_t           ret, window_size, min_block_id;
     xqc_fec_ctl_t       *fec_ctl;
@@ -1352,7 +1423,7 @@ xqc_process_src_symbol(xqc_connection_t *conn, uint64_t block_id, uint64_t symbo
     }
 
     // insert into src symbol_list according to block id and symbol idx
-    ret = xqc_insert_src_symbol_by_seq(conn, symbol_list, block_id, symbol_idx, &conn->fec_ctl->fec_src_syb_num, symbol, symbol_size);
+    ret = xqc_insert_src_symbol_by_seq(conn, symbol_list, block_id, symbol_idx, &conn->fec_ctl->fec_src_syb_num, symbol, symbol_size, block_k);
     if (ret != XQC_OK) {
         xqc_log(conn->log, XQC_LOG_DEBUG, "|quic_fec|current symbol is already exists|block_id:%d|symbol_idx:%d", block_id, symbol_idx);
         return ret;
@@ -1421,14 +1492,14 @@ xqc_process_rpr_symbol(xqc_connection_t *conn, xqc_fec_rpr_syb_t *tmp_rpr_symbol
     return XQC_OK;
 }
 
-xqc_int_t
-xqc_get_symbol_flag(xqc_connection_t *conn, uint64_t block_id)
+void
+xqc_get_symbol_flag(xqc_connection_t *conn, uint64_t block_id, xqc_fec_symbol_flag_t *symbol_flag)
 {
     xqc_list_head_t *pos, *next;
-    xqc_int_t symbol_flag, max_src_symbol_num;
-    
-    symbol_flag = 0;
-    max_src_symbol_num = conn->remote_settings.fec_max_symbols_num;
+    xqc_int_t max_src_symbol_num;
+
+    xqc_memset(symbol_flag, 0, sizeof(*symbol_flag));
+    max_src_symbol_num = xqc_fec_recv_blk_k(conn, block_id);
 
     xqc_list_for_each_safe(pos, next, &conn->fec_ctl->fec_recv_src_syb_list) {
         xqc_fec_src_syb_t *src_symbol = xqc_list_entry(pos, xqc_fec_src_syb_t, fec_list);
@@ -1436,7 +1507,7 @@ xqc_get_symbol_flag(xqc_connection_t *conn, uint64_t block_id)
             break;
         }
         if (src_symbol->block_id == block_id) {
-            symbol_flag |= (1 << src_symbol->symbol_idx);
+            xqc_fec_symbol_flag_set(symbol_flag, src_symbol->symbol_idx);
         }
     }
     xqc_list_for_each_safe(pos, next, &conn->fec_ctl->fec_recv_rpr_syb_list) {
@@ -1445,10 +1516,63 @@ xqc_get_symbol_flag(xqc_connection_t *conn, uint64_t block_id)
             break;
         }
         if (rpr_symbol->block_id == block_id) {
-            symbol_flag |= (1 << (rpr_symbol->symbol_idx + max_src_symbol_num));
+            xqc_fec_symbol_flag_set(symbol_flag, rpr_symbol->symbol_idx + max_src_symbol_num);
         }
     }
-    return symbol_flag;
+}
+
+xqc_int_t
+xqc_fec_recv_blk_k(xqc_connection_t *conn, uint64_t block_id)
+{
+    xqc_list_head_t *pos, *next;
+
+    xqc_list_for_each_safe(pos, next, &conn->fec_ctl->fec_recv_src_syb_list) {
+        xqc_fec_src_syb_t *src_symbol = xqc_list_entry(pos, xqc_fec_src_syb_t, fec_list);
+        if (src_symbol->block_id > block_id) {
+            break;
+        }
+        if (src_symbol->block_id == block_id && src_symbol->block_k > 0) {
+            return src_symbol->block_k;
+        }
+    }
+    if (conn->conn_settings.fec_params.fec_decoder_scheme == XQC_REED_SOLOMON_CODE) {
+        xqc_list_for_each_safe(pos, next, &conn->fec_ctl->fec_recv_rpr_syb_list) {
+            xqc_fec_rpr_syb_t *rpr_symbol = xqc_list_entry(pos, xqc_fec_rpr_syb_t, fec_list);
+            if (rpr_symbol->block_id > block_id) {
+                break;
+            }
+            if (rpr_symbol->block_id == block_id && rpr_symbol->repair_key_size > 0) {
+                return rpr_symbol->repair_key_size;
+            }
+        }
+    }
+    return conn->remote_settings.fec_max_symbols_num;
+}
+
+xqc_int_t
+xqc_fec_send_blk_k(xqc_connection_t *conn, uint8_t bm_idx)
+{
+    if (conn->fec_ctl->fec_send_blk_k[bm_idx] > 0) {
+        return conn->fec_ctl->fec_send_blk_k[bm_idx];
+    }
+    return xqc_get_fec_blk_size(conn, bm_idx);
+}
+
+size_t
+xqc_fec_space(xqc_connection_t *conn)
+{
+    xqc_int_t k;
+
+    if (conn->conn_settings.fec_params.fec_encoder_scheme != XQC_REED_SOLOMON_CODE) {
+        return XQC_FEC_SPACE;
+    }
+    /* both the source packets and the repair packet get the extra bytes, so half the extra key length is
+     * enough; +2 for the longer key-size varint and rounding */
+    k = xqc_get_fec_blk_size(conn, XQC_DEFAULT_SIZE_REQ);
+    if (k <= XQC_RS_BASE_KEY_SIZE) {
+        return XQC_FEC_SPACE;
+    }
+    return XQC_FEC_SPACE + (k - XQC_RS_BASE_KEY_SIZE + 1) / 2 + 2;
 }
 
 xqc_int_t
@@ -1547,7 +1671,7 @@ xqc_on_fec_negotiate_success(xqc_connection_t *conn, xqc_transport_params_t para
 xqc_int_t
 xqc_get_fec_rpr_num(float fec_code_rate, xqc_int_t src_syb_num)
 {
-    return xqc_min(XQC_REPAIR_LEN, xqc_max(1, xqc_min(src_syb_num, XQC_FEC_MAX_SYMBOL_NUM_PBLOCK) * fec_code_rate + 1));
+    return xqc_min(XQC_REPAIR_LEN, xqc_max(1, xqc_min(src_syb_num, XQC_FEC_MAX_PM_SYMBOL_NUM) * fec_code_rate + 1));
 }
 
 void
@@ -1558,7 +1682,7 @@ xqc_fec_on_stream_size_changed(xqc_stream_t *quic_stream)
     uint32_t        src_syb_num, rpr_syb_num;
 
     conn = quic_stream->stream_conn;
-    src_syb_num = xqc_min(quic_stream->stream_fec_ctl.stream_fec_syb_num, XQC_FEC_MAX_SYMBOL_NUM_PBLOCK);
+    src_syb_num = xqc_min(quic_stream->stream_fec_ctl.stream_fec_syb_num, XQC_FEC_MAX_PM_SYMBOL_NUM);
     // fec_code_rate should be pre-set in bitrate_allocator
     fec_code_rate = conn->conn_settings.fec_params.fec_code_rate;
     rpr_syb_num = xqc_get_fec_rpr_num(fec_code_rate, src_syb_num);

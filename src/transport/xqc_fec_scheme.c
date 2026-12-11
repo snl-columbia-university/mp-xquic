@@ -131,7 +131,7 @@ xqc_fec_cc_decoder(xqc_connection_t *conn, xqc_fec_rpr_syb_t *rpr_symbol, uint8_
     if (ret == XQC_OK) {
         xqc_log(conn->log, XQC_LOG_DEBUG, "|process packet of block %d successfully.", block_id);
         // insert into source list
-        ret = xqc_process_src_symbol(conn, block_id, lack_syb_id, payload_p, rpr_symbol->payload_size);
+        ret = xqc_process_src_symbol(conn, block_id, lack_syb_id, payload_p, rpr_symbol->payload_size, 0);
         if (ret == -XQC_EFEC_TOLERABLE_ERROR) {
             ret = XQC_OK;
         }

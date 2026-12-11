@@ -185,6 +185,8 @@ int main(int argc, char *argv[]) {
             .block              = get_env_or_default_int("APP_FEC_BLOCK", 0),
             .rate               = (float)get_env_or_default_double("APP_FEC_RATE", 0.0),
             .repairs_on_standby = get_env_or_default_int("APP_FEC_STANDBY", 0),
+            .dynamic            = get_env_or_default_int("APP_FEC_DYNAMIC", 0),
+            .min_frags          = get_env_or_default_int("APP_FEC_MIN_FRAGS", 0),
             .standby_paths      = get_env_or_default("APP_STANDBY_PATHS", "")
         }
     };

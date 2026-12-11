@@ -14,7 +14,14 @@ xqc_build_generator_matrix(unsigned char src_symbol_num, unsigned char total_sym
     unsigned char (*GM)[XQC_RSM_COL])
 {
     int tmp_gm_col, invert_gm_col;
-    unsigned char tmp_GM[XQC_RSM_COL * 2][XQC_RSM_COL] = {{0}}, invert_GM[XQC_RSM_COL][XQC_RSM_COL] = {{0}};
+    /* 48 KB at XQC_RSM_COL 128: on the heap, not the stack */
+    unsigned char (*tmp_GM)[XQC_RSM_COL] = xqc_calloc(XQC_RSM_COL * 2, sizeof(*tmp_GM));
+    unsigned char (*invert_GM)[XQC_RSM_COL] = xqc_calloc(XQC_RSM_COL, sizeof(*invert_GM));
+    if (tmp_GM == NULL || invert_GM == NULL) {
+        xqc_free(tmp_GM);
+        xqc_free(invert_GM);
+        return;
+    }
 
     tmp_gm_col = invert_gm_col = XQC_RSM_COL;
 
@@ -27,12 +34,67 @@ xqc_build_generator_matrix(unsigned char src_symbol_num, unsigned char total_sym
     xqc_matrix_time(total_symbol_num, src_symbol_num, tmp_GM,
                     src_symbol_num, src_symbol_num, invert_GM,
                     total_symbol_num, src_symbol_num, GM);
+    xqc_free(tmp_GM);
+    xqc_free(invert_GM);
 }
 
 void
 xqc_reed_solomon_init_one(xqc_connection_t *conn, uint8_t bm_idx)
 {
     return;
+}
+
+/* repair rows k .. k+XQC_REPAIR_LEN-1 of the generator matrix for k source symbols, built once per k.
+ * A row depends only on k and its index, so a block can use any r <= XQC_REPAIR_LEN of them. */
+static unsigned char *
+xqc_rs_repair_rows(xqc_connection_t *conn, xqc_int_t k)
+{
+    unsigned char **slot, *rows, (*gm)[XQC_RSM_COL];
+
+    if (k <= 0 || k > XQC_FEC_MAX_SYMBOL_NUM_PBLOCK || k + XQC_REPAIR_LEN > XQC_FEC_MAX_SYMBOL_NUM) {
+        return NULL;
+    }
+    slot = &conn->fec_ctl->fec_rs_repair_rows[k];
+    if (*slot == NULL) {
+        gm = xqc_calloc(2 * XQC_RSM_COL, sizeof(*gm));
+        rows = xqc_calloc(XQC_REPAIR_LEN, XQC_RSM_COL);
+        if (gm == NULL || rows == NULL) {
+            xqc_free(gm);
+            xqc_free(rows);
+            return NULL;
+        }
+        xqc_build_generator_matrix(k, k + XQC_REPAIR_LEN, gm);
+        xqc_memcpy(rows, gm[k], XQC_REPAIR_LEN * XQC_RSM_COL);
+        xqc_free(gm);
+        *slot = rows;
+    }
+    return *slot;
+}
+
+xqc_int_t
+xqc_reed_solomon_set_block(xqc_connection_t *conn, uint8_t bm_idx, xqc_int_t k, xqc_int_t r)
+{
+    xqc_int_t       i;
+    unsigned char  *rows, *key_p;
+
+    rows = xqc_rs_repair_rows(conn, k);
+    if (rows == NULL || r <= 0 || r > XQC_REPAIR_LEN || k > XQC_MAX_RPR_KEY_SIZE) {
+        return -XQC_EPARAM;
+    }
+    for (i = 0; i < XQC_REPAIR_LEN; i++) {
+        key_p = conn->fec_ctl->fec_send_repair_key[bm_idx][i].payload;
+        if (key_p == NULL) {
+            return -XQC_EMALLOC;
+        }
+        if (i < r) {
+            xqc_memcpy(key_p, rows + i * XQC_RSM_COL, k);
+            xqc_set_object_value(&conn->fec_ctl->fec_send_repair_key[bm_idx][i], 1, key_p, k);
+
+        } else {
+            conn->fec_ctl->fec_send_repair_key[bm_idx][i].is_valid = 0;
+        }
+    }
+    return XQC_OK;
 }
 
 void
@@ -44,7 +106,10 @@ xqc_reed_solomon_init(xqc_connection_t *conn)
     max_src_symbol_num = xqc_get_fec_blk_size(conn, XQC_DEFAULT_SIZE_REQ);
     repair_symbol_num = conn->fec_ctl->fec_send_required_repair_num[XQC_DEFAULT_SIZE_REQ];
 
-    if (max_src_symbol_num > XQC_REPAIR_LEN) {
+    /* a repair key holds one coefficient per source symbol; source + repair rows must fit GF(2^8) */
+    if (max_src_symbol_num > XQC_MAX_RPR_KEY_SIZE
+        || max_src_symbol_num + repair_symbol_num > XQC_FEC_MAX_SYMBOL_NUM)
+    {
         conn->conn_settings.enable_encode_fec = 0;
         conn->local_settings.enable_encode_fec = 0;
         conn->conn_settings.fec_params.fec_encoder_scheme = 0;
@@ -137,8 +202,19 @@ xqc_reed_solomon_encode(xqc_connection_t *conn, unsigned char *stream, size_t st
     symbol_idx = conn->fec_ctl->fec_send_symbol_num[fec_bm_mode];
     repair_symbol_num = conn->fec_ctl->fec_send_required_repair_num[fec_bm_mode];
 
-    ret = xqc_rs_code_one_symbol(conn->fec_ctl->decode_matrix + max_src_symbol_num, stream, outputs,
-                                 repair_symbol_num, st_size, symbol_idx);
+    if (conn->fec_ctl->fec_send_blk_k[fec_bm_mode] > 0) {
+        /* dynamic block: rows for this block's k */
+        unsigned char *rows = xqc_rs_repair_rows(conn, conn->fec_ctl->fec_send_blk_k[fec_bm_mode]);
+        if (rows == NULL) {
+            return -XQC_EFEC_SCHEME_ERROR;
+        }
+        ret = xqc_rs_code_one_symbol((unsigned char (*)[XQC_RSM_COL])rows, stream, outputs,
+                                     repair_symbol_num, st_size, symbol_idx);
+
+    } else {
+        ret = xqc_rs_code_one_symbol(conn->fec_ctl->decode_matrix + max_src_symbol_num, stream, outputs,
+                                     repair_symbol_num, st_size, symbol_idx);
+    }
     for (i = 0; i < repair_symbol_num; i++) {
         // set validation and payload size of fec_send_repair_symbols_buff object
         tmp_size = xqc_max(st_size, conn->fec_ctl->fec_send_repair_symbols_buff[fec_bm_mode][i].payload_size);
@@ -160,7 +236,8 @@ xqc_reed_solomon_encode(xqc_connection_t *conn, unsigned char *stream, size_t st
 }
 
 void
-xqc_gen_invert_GM(xqc_connection_t *conn, int row, int col, unsigned char (*GM)[XQC_RSM_COL], xqc_int_t block_idx, xqc_int_t symbol_flag)
+xqc_gen_invert_GM(xqc_connection_t *conn, int row, int col, unsigned char (*GM)[XQC_RSM_COL], xqc_int_t block_idx,
+    const xqc_fec_symbol_flag_t *symbol_flag)
 {
     xqc_int_t i, j, k, symbol_num, repair_symbol_num, src_symbol_num, symbol_idx, ret;
     xqc_list_head_t *pos, *next;
@@ -176,7 +253,7 @@ xqc_gen_invert_GM(xqc_connection_t *conn, int row, int col, unsigned char (*GM)[
 
     for (i = 0; i < row; i++) {
         for (k = symbol_idx; k < col; k++) {
-            if (symbol_flag & (1 << k)) {
+            if (xqc_fec_symbol_flag_test(symbol_flag, k)) {
                 symbol_idx = k;
                 GM[i][symbol_idx] = 1;
                 symbol_idx++;
@@ -208,15 +285,23 @@ xqc_reed_solomon_decode(xqc_connection_t *conn, unsigned char **outputs, size_t 
      * 2. 将recv symbols格式化
      * 3. 逆矩阵 * recv symbols
      */
-    xqc_int_t           i, j, ret, recv_symbols_num, recv_source_symbols_num, symbol_flag, max_src_symbol_num, loss_src_num;
+    xqc_int_t           i, j, ret, recv_symbols_num, recv_source_symbols_num, max_src_symbol_num, loss_src_num;
+    xqc_fec_symbol_flag_t symbol_flag;
     unsigned char       GM[XQC_RSM_COL][XQC_RSM_COL] = {{0}}, *recv_symbols_buff[XQC_RSM_COL], *recovered_symbols_buff[XQC_FEC_MAX_SYMBOL_NUM_PBLOCK];
     xqc_int_t           loss_symbol_idx[XQC_RSM_COL] = {-1};
 
     *output_size = loss_src_num = 0;
     recv_source_symbols_num = xqc_cnt_src_symbols_num(conn->fec_ctl, block_idx);
     recv_symbols_num =  recv_source_symbols_num + xqc_cnt_rpr_symbols_num(conn->fec_ctl, block_idx);
-    symbol_flag = xqc_get_symbol_flag(conn, block_idx);
-    max_src_symbol_num = conn->remote_settings.fec_max_symbols_num;
+    xqc_get_symbol_flag(conn, block_idx, &symbol_flag);
+    max_src_symbol_num = xqc_fec_recv_blk_k(conn, block_idx);
+
+    /* the matrix and buffers below hold one row per source symbol */
+    if (recv_symbols_num > XQC_RSM_COL || max_src_symbol_num > XQC_RSM_COL) {
+        xqc_log(conn->log, XQC_LOG_ERROR, "|quic_fec|xqc_reed_solomon_decode|too many symbols|recv:%d|max_src:%d|",
+                recv_symbols_num, max_src_symbol_num);
+        return -XQC_EFEC_SCHEME_ERROR;
+    }
 
     for (i = 0; i < recv_symbols_num; i++) {
         recv_symbols_buff[i] = xqc_calloc(XQC_MAX_SYMBOL_SIZE, sizeof(unsigned char));
@@ -224,13 +309,13 @@ xqc_reed_solomon_decode(xqc_connection_t *conn, unsigned char **outputs, size_t 
     }
 
     for (i = 0; i < max_src_symbol_num; i++) {
-        if ((symbol_flag & (1 << i)) == 0) {
+        if (!xqc_fec_symbol_flag_test(&symbol_flag, i)) {
             loss_symbol_idx[loss_src_num] = i;
             loss_src_num++;
         }
     }
 
-    xqc_gen_invert_GM(conn, recv_source_symbols_num, recv_symbols_num, GM, block_idx, symbol_flag);
+    xqc_gen_invert_GM(conn, recv_source_symbols_num, recv_symbols_num, GM, block_idx, &symbol_flag);
 
     // get symbols and make them into matrix according to block idx;
     i = xqc_get_symbols_buff(recv_symbols_buff, conn->fec_ctl, block_idx, output_size);

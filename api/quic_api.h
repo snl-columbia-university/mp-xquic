@@ -123,6 +123,8 @@ typedef struct {
     float rate;                 /* code rate; 0 = xquic default */
     int repairs_on_standby;     /* 1 = send repairs on a standby path (XQC_FEC_MP_USE_STB) */
     const char *standby_paths;  /* client: path indexes to create as standby, e.g. "3,4,5" */
+    int dynamic;                /* rs only: 1 = one block per message (k = fragments), block = cap on k (default 128) */
+    int min_frags;              /* with dynamic: messages with fewer fragments go without FEC (default 0: every message) */
 } quic_fec_config_t;
 
 typedef struct {

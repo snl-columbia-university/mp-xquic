@@ -26,6 +26,8 @@ xqc_int_t xqc_rs_code_symbols(unsigned char (*GM_rows)[XQC_RSM_COL], unsigned ch
 
 void xqc_reed_solomon_init(xqc_connection_t *conn);
 void xqc_reed_solomon_init_one(xqc_connection_t *conn, uint8_t bm_idx);
+/* dynamic block: load the repair keys for a block of k source symbols and r repairs */
+xqc_int_t xqc_reed_solomon_set_block(xqc_connection_t *conn, uint8_t bm_idx, xqc_int_t k, xqc_int_t r);
 xqc_int_t xqc_reed_solomon_decode(xqc_connection_t *conn, unsigned char **outputs, size_t *output_size, xqc_int_t block_idx);
 xqc_int_t xqc_reed_solomon_encode(xqc_connection_t *conn, unsigned char *stream, size_t st_size, unsigned char **outputs,
     uint8_t fec_bm_mode);
