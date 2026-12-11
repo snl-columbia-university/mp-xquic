@@ -29,7 +29,8 @@ const char *xqc_tls_group_str[XQC_TLS_GROUP_MAX] = {
 xqc_connection_t *
 xqc_client_connect(xqc_engine_t *engine, const xqc_conn_settings_t *conn_settings,
     const unsigned char *token, unsigned token_len, const char *server_host, int no_crypto_flag,
-    const xqc_conn_ssl_config_t *conn_ssl_config, const char *alpn, 
+    const xqc_conn_ssl_config_t *conn_ssl_config, const char *alpn,
+    const struct sockaddr *local_addr, socklen_t local_addrlen,
     const struct sockaddr *peer_addr, socklen_t peer_addrlen, void *user_data)
 {
     xqc_cid_t dcid;
@@ -40,6 +41,12 @@ xqc_client_connect(xqc_engine_t *engine, const xqc_conn_settings_t *conn_setting
     if (NULL == conn_ssl_config) {
         xqc_log(engine->log, XQC_LOG_ERROR,
                 "|xqc_conn_ssl_config is NULL|");
+        return NULL;
+    }
+
+    if (local_addrlen > sizeof(struct sockaddr_in6)) {
+        xqc_log(engine->log, XQC_LOG_ERROR,
+                "|local addr too large|addr_len:%d|", (int)local_addrlen);
         return NULL;
     }
 
@@ -81,6 +88,11 @@ xqc_client_connect(xqc_engine_t *engine, const xqc_conn_settings_t *conn_setting
     if (token && token_len > 0) {
         xc->conn_token_len = token_len;
         memcpy(xc->conn_token, token, token_len);
+    }
+
+    if (local_addr && local_addrlen > 0) {
+        xc->local_addrlen = local_addrlen;
+        memcpy(xc->local_addr, local_addr, local_addrlen);
     }
 
     if (peer_addr && peer_addrlen > 0) {
@@ -125,8 +137,10 @@ xqc_client_connect(xqc_engine_t *engine, const xqc_conn_settings_t *conn_setting
 const xqc_cid_t *
 xqc_connect(xqc_engine_t *engine, const xqc_conn_settings_t *conn_settings, 
     const unsigned char *token, unsigned token_len, const char *server_host, int no_crypto_flag,
-    const xqc_conn_ssl_config_t *conn_ssl_config, const struct sockaddr *peer_addr,
-    socklen_t peer_addrlen, const char *alpn, void *user_data)
+    const xqc_conn_ssl_config_t *conn_ssl_config,
+    const struct sockaddr *local_addr, socklen_t local_addrlen,
+    const struct sockaddr *peer_addr, socklen_t peer_addrlen,
+    const char *alpn, void *user_data)
 {
     xqc_connection_t *conn;
 
@@ -134,8 +148,9 @@ xqc_connect(xqc_engine_t *engine, const xqc_conn_settings_t *conn_settings,
         return NULL;
     }
 
-    conn = xqc_client_connect(engine, conn_settings, token, token_len, server_host, no_crypto_flag, 
-                              conn_ssl_config, alpn, peer_addr, peer_addrlen, user_data);
+    conn = xqc_client_connect(engine, conn_settings, token, token_len, server_host, no_crypto_flag,
+                              conn_ssl_config, alpn, local_addr, local_addrlen,
+                              peer_addr, peer_addrlen, user_data);
     if (conn) {
         return &conn->scid_set.user_scid;
     }

@@ -15,6 +15,8 @@ xqc_connection_t *xqc_client_connect(xqc_engine_t *engine,
     int no_crypto_flag,
     const xqc_conn_ssl_config_t *conn_ssl_config,
     const char *alpn,
+    const struct sockaddr *local_addr,
+    socklen_t local_addrlen,
     const struct sockaddr *peer_addr,
     socklen_t peer_addrlen,
     void *user_data);

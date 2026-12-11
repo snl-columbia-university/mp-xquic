@@ -854,7 +854,7 @@ int main(int argc, char *argv[])
 
     const xqc_cid_t *cid;
     cid = xqc_connect(ctx.engine, &conn_settings, user_conn->token, user_conn->token_len,
-                      server_addr, 0, &conn_ssl_config, user_conn->peer_addr,
+                      server_addr, 0, &conn_ssl_config, NULL, 0, user_conn->peer_addr,
                       user_conn->peer_addrlen, XQC_ALPN_MOQ_QUIC, user_session);
     if (cid == NULL) {
         printf("xqc_connect error, delete cache files then retry once\n");
@@ -869,7 +869,7 @@ int main(int argc, char *argv[])
         conn_ssl_config.transport_parameter_data_len = 0;
         
         cid = xqc_connect(ctx.engine, &conn_settings, user_conn->token, user_conn->token_len,
-                          server_addr, 0, &conn_ssl_config, user_conn->peer_addr,
+                          server_addr, 0, &conn_ssl_config, NULL, 0, user_conn->peer_addr,
                           user_conn->peer_addrlen, XQC_ALPN_MOQ_QUIC, user_session);
     }
     if (cid == NULL) {

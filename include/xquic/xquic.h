@@ -467,6 +467,8 @@ typedef enum {
  * @param conn_user_data user_data of connection
  * @param buf packet buffer
  * @param size packet size
+ * @param local_addr local address of the path
+ * @param local_addrlen local address length
  * @param peer_addr peer address
  * @param peer_addrlen peer address length
  * @param conn_user_data user_data of connection
@@ -477,6 +479,7 @@ typedef enum {
  */
 typedef ssize_t (*xqc_socket_write_ex_pt)(uint64_t path_id,
     const unsigned char *buf, size_t size,
+    const struct sockaddr *local_addr, socklen_t local_addrlen,
     const struct sockaddr *peer_addr, socklen_t peer_addrlen,
     void *conn_user_data);
 
@@ -486,6 +489,8 @@ typedef ssize_t (*xqc_socket_write_ex_pt)(uint64_t path_id,
  * @param path_id path identifier
  * @param msg_iov vector of messages
  * @param vlen count of messages
+ * @param local_addr local address of the path
+ * @param local_addrlen local address length
  * @param peer_addr peer address
  * @param peer_addrlen peer address length
  * @param conn_user_data user_data of connection, which was the parameter of xqc_connect set by
@@ -497,6 +502,7 @@ typedef ssize_t (*xqc_socket_write_ex_pt)(uint64_t path_id,
  */
 typedef ssize_t (*xqc_send_mmsg_ex_pt)(uint64_t path_id,
     const struct iovec *msg_iov, unsigned int vlen,
+    const struct sockaddr *local_addr, socklen_t local_addrlen,
     const struct sockaddr *peer_addr, socklen_t peer_addrlen,
     void *conn_user_data);
 
@@ -1855,6 +1861,9 @@ xqc_connection_t *xqc_engine_get_conn_by_scid(xqc_engine_t *engine,
  * and might be modified or removed
  * @param conn_ssl_config For handshake
  * @param user_data application data, for connection usage
+ * @param local_addr local address the initial path sends from, NULL if
+ * unspecified
+ * @param local_addrlen length of local_addr, 0 if local_addr is NULL
  * @param peer_addr address of peer
  * @param peer_addrlen length of peer_addr
  * @param alpn Application-Layer-Protocol, MUST NOT be NULL
@@ -1866,6 +1875,7 @@ const xqc_cid_t *xqc_connect(xqc_engine_t *engine,
     const unsigned char *token, unsigned token_len,
     const char *server_host, int no_crypto_flag,
     const xqc_conn_ssl_config_t *conn_ssl_config,
+    const struct sockaddr *local_addr, socklen_t local_addrlen,
     const struct sockaddr *peer_addr, socklen_t peer_addrlen,
     const char *alpn, void *user_data);
 
@@ -2195,12 +2205,20 @@ xqc_conn_qos_stats_t xqc_conn_get_qos_stats(xqc_engine_t *engine, const xqc_cid_
  * @param cid scid for connection
  * @param new_path_id if new path is created successfully, return new_path_id in this param
  * @param path_status the initial status of the new path (1 = STANDBY, other values = AVAILABLE)
+ * @param local_addr local address the new path sends from, NULL to inherit
+ * the connection's local address
+ * @param local_addrlen length of local_addr, 0 if local_addr is NULL
+ * @param peer_addr peer address the new path sends to, NULL to inherit the
+ * connection's peer address
+ * @param peer_addrlen length of peer_addr, 0 if peer_addr is NULL
  * @return XQC_OK (0) when success, <0 for error
  */
 XQC_EXPORT_PUBLIC_API
 xqc_int_t xqc_conn_create_path(xqc_engine_t *engine,
     const xqc_cid_t *cid, uint64_t *new_path_id,
-    int path_status);
+    int path_status,
+    const struct sockaddr *local_addr, socklen_t local_addrlen,
+    const struct sockaddr *peer_addr, socklen_t peer_addrlen);
 
 
 /**

@@ -1961,6 +1961,8 @@ xqc_send_burst(xqc_connection_t *conn, xqc_path_ctx_t *path, struct iovec *iov, 
 
     } else if (conn->transport_cbs.write_mmsg_ex) {
         sent_cnt = conn->transport_cbs.write_mmsg_ex(path->path_id, iov, cnt,
+                                                (struct sockaddr *)path->local_addr,
+                                                path->local_addrlen,
                                                 (struct sockaddr *)path->peer_addr,
                                                 path->peer_addrlen,
                                                 xqc_conn_get_user_data(conn));
@@ -2629,6 +2631,8 @@ xqc_send(xqc_connection_t *conn, xqc_path_ctx_t *path, unsigned char *data, unsi
     
     if (conn->transport_cbs.write_socket_ex) {
         sent = conn->transport_cbs.write_socket_ex(path->path_id, data, len,
+                                                   (struct sockaddr *)path->local_addr,
+                                                   path->local_addrlen,
                                                    (struct sockaddr *)path->peer_addr,
                                                    path->peer_addrlen,
                                                    xqc_conn_get_user_data(conn));
@@ -7083,6 +7087,8 @@ xqc_conn_send_path_challenge(xqc_connection_t *conn, xqc_path_ctx_t *path)
     packet_out->po_sent_time = now;
 
     sent = conn->transport_cbs.write_socket_ex(path->path_id, conn->enc_pkt, conn->enc_pkt_len,
+                                                       (struct sockaddr *)path->local_addr,
+                                                       path->local_addrlen,
                                                        (struct sockaddr *)path->rebinding_addr,
                                                        path->rebinding_addrlen,
                                                        xqc_conn_get_user_data(conn));
