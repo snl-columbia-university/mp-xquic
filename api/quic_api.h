@@ -209,12 +209,12 @@ quic_endpoint_t *quic_server_start(const quic_server_config_t *config);
 /**
  * Send data over QUIC (Datagram or Stream depending on mode).
  */
-int quic_send(quic_endpoint_t *ep, const uint8_t *data, size_t len);
+int quic_send(quic_endpoint_t *ep, xqc_connection_t *conn, const uint8_t *data, size_t len);
 
 /**
  * Send batch data over QUIC (Datagram or Stream depending on mode).
  */
-int quic_send_msg(quic_endpoint_t *ep, struct iovec *iov, size_t iov_size);
+int quic_send_msg(quic_endpoint_t *ep, xqc_connection_t *conn, struct iovec *iov, size_t iov_size);
 
 /**
  * Stop endpoint event loop and free resources.

@@ -863,32 +863,36 @@ quic_endpoint_t *quic_server_start(const quic_server_config_t *config) {
 }
 
 // External QUIC send endpoints
-int quic_send(quic_endpoint_t *ep, const uint8_t *data, size_t len) {
-    if (!ep || !ep->conn) return -1;
+int quic_send(quic_endpoint_t *ep, xqc_connection_t *conn, const uint8_t *data, size_t len) {
+    if (!ep || !conn) return -1;
     if (ep->rtp_tag) return quic_rtp_send(ep, data, len);
+    quic_conn_t *c = find_connection(ep, conn);
+    if (!c) return -1;
 
     if (ep->datagram_mode) {
         uint8_t buf[MAX_DGRAM_SIZE];
         if (len + DGRAM_HEADER_SIZE > sizeof(buf)) return -1;
 
-        uint16_t dgram_header_id = ep->dgram_header_id++;
-        uint64_t dgram_id = pack_dgram_id(ep->msg_id++, 0, 0, dgram_header_id);
+        uint16_t dgram_header_id = c->dgram_header_id++;
+        uint64_t dgram_id = pack_dgram_id(c->msg_id++, 0, 0, dgram_header_id);
 
         uint16_t net_header_id = htons(dgram_header_id);
         memcpy(buf, &net_header_id, DGRAM_HEADER_SIZE);
         memcpy(buf + DGRAM_HEADER_SIZE, data, len);
 
         LOG_DEBUG("[quic] packed dgram: msg_id=%u, frag_idx=0, max_frag_idx=0, wire_id=%u, full_dgram_id=%lu\n", 
-            ep->msg_id - 1, dgram_header_id, (unsigned long)dgram_id);
+            c->msg_id - 1, dgram_header_id, (unsigned long)dgram_id);
 
-        return xqc_datagram_send(ep->conn, buf, len + DGRAM_HEADER_SIZE, &dgram_id, quic_fec_dgram_qos(ep));
-    } else if (ep->stream) {
-        return (int)xqc_stream_send(ep->stream, (unsigned char *)data, len, 0);
+        return xqc_datagram_send(c->conn, buf, len + DGRAM_HEADER_SIZE, &dgram_id, quic_fec_dgram_qos(ep));
+    } else if (c->stream) {
+        return (int)xqc_stream_send(c->stream, (unsigned char *)data, len, 0);
     }
     return -1;
 }
-int quic_send_msg(quic_endpoint_t *ep, struct iovec *iov, size_t iov_size) {
-    if (!ep || !ep->conn || !iov || iov_size == 0) return -1;
+int quic_send_msg(quic_endpoint_t *ep, xqc_connection_t *conn, struct iovec *iov, size_t iov_size) {
+    if (!ep || !conn || !iov || iov_size == 0) return -1;
+    quic_conn_t *c = find_connection(ep, conn);
+    if (!c) return -1;
 
     if (ep->datagram_mode) {
         if (iov_size > MAX_BATCH_SIZE) {
@@ -900,14 +904,14 @@ int quic_send_msg(quic_endpoint_t *ep, struct iovec *iov, size_t iov_size) {
         uint64_t out_dgram_ids[MAX_BATCH_SIZE];
         static __thread uint8_t buf[MAX_BATCH_SIZE][MAX_DGRAM_SIZE]; 
 
-        uint16_t batch_msg_id = ep->msg_id++;
+        uint16_t batch_msg_id = c->msg_id++;
         uint8_t max_frag_idx = (uint8_t)(iov_size - 1);
 
         for (size_t i = 0; i < iov_size; i++) {
             size_t len = iov[i].iov_len;
             if (len + DGRAM_HEADER_SIZE > MAX_DGRAM_SIZE) return -1;
 
-            uint16_t dgram_header_id = ep->dgram_header_id++;
+            uint16_t dgram_header_id = c->dgram_header_id++;
             out_dgram_ids[i] = pack_dgram_id(batch_msg_id, (uint8_t)i, max_frag_idx, dgram_header_id);
 
             uint16_t net_wire_id = htons(dgram_header_id);
@@ -924,12 +928,12 @@ int quic_send_msg(quic_endpoint_t *ep, struct iovec *iov, size_t iov_size) {
         size_t sent_cnt = 0;
         size_t sent_bytes = 0;
         
-        return xqc_datagram_send_multiple(ep->conn, batch_iov, out_dgram_ids, iov_size, &sent_cnt, &sent_bytes, quic_fec_dgram_qos(ep));
+        return xqc_datagram_send_multiple(c->conn, batch_iov, out_dgram_ids, iov_size, &sent_cnt, &sent_bytes, quic_fec_dgram_qos(ep));
 
-    } else if (ep->stream) {
+    } else if (c->stream) {
         int ret = 0;
         for (size_t i = 0; i < iov_size; i++) {
-            ret = (int)xqc_stream_send(ep->stream, iov[i].iov_base, iov[i].iov_len, 0);
+            ret = (int)xqc_stream_send(c->stream, iov[i].iov_base, iov[i].iov_len, 0);
             if (ret < 0) break;
         }
         return ret;

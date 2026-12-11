@@ -455,7 +455,7 @@ int main(int argc, char *argv[]) {
         }
 
         // send all fragments in a single call
-        int error = quic_send_msg(client, iovs, total_frags);
+        int error = quic_send_msg(client, client->conn, iovs, total_frags);
 
         if (error < 0) {
             // error
