@@ -57,7 +57,11 @@ void quic_endpoint_step(quic_endpoint_t *ep) {
 }
 
 int is_connected(quic_endpoint_t *ep) {
-    return ep ? ep->connected : 0;
+    if (!ep) return 0;
+    for (int i = 0; i < MAX_CONNS; i++) {
+        if (ep->connections[i].conn && ep->connections[i].connected) return 1;
+    }
+    return 0;
 }
 
 static xqc_usec_t get_timestamp(void) {
@@ -287,25 +291,27 @@ static ssize_t cid_generate_cb(const xqc_cid_t *ori_cid, uint8_t *cid_buf,
 
 // QUIC stream callbacks
 static int stream_create_notify(xqc_stream_t *strm, void *user_data) {
-    quic_endpoint_t *ep = (quic_endpoint_t *)xqc_get_conn_alp_user_data_by_stream(strm);
-    if (ep) {
-        xqc_stream_set_user_data(strm, ep);
-        ep->stream = strm;
+    quic_endpoint_t *ep = (quic_endpoint_t *)xqc_get_conn_user_data_by_stream(strm);
+    quic_conn_t *c = (quic_conn_t *)xqc_get_conn_alp_user_data_by_stream(strm);
+    if (c) {
+        xqc_stream_set_user_data(strm, c);
+        c->stream = strm;
     }
     LOG_INFO("[%s-quic] stream %lu created\n", ep && ep->mode == QUIC_MODE_SERVER ? "server" : "client", (unsigned long)xqc_stream_id(strm));
     return 0;
 }
 static int stream_close_notify(xqc_stream_t *strm, void *user_data) { 
     LOG_INFO("[quic] stream %lu closed\n", (unsigned long)xqc_stream_id(strm));
-    quic_endpoint_t *ep = (quic_endpoint_t *)user_data;
-    if (ep && ep->stream == strm) {
-        ep->stream = NULL;
+    quic_conn_t *c = (quic_conn_t *)user_data;
+    if (c && c->stream == strm) {
+        c->stream = NULL;
     }
     return 0; 
 }
 static int stream_read_notify(xqc_stream_t *strm, void *user_data) {
-    quic_endpoint_t *ep = (quic_endpoint_t *)user_data;
-    if (!ep) return -1;
+    quic_endpoint_t *ep = (quic_endpoint_t *)xqc_get_conn_user_data_by_stream(strm);
+    quic_conn_t *c = (quic_conn_t *)user_data;
+    if (!ep || !c) return -1;
 
     unsigned char buf[2000];
     uint8_t fin = 0;
@@ -316,7 +322,7 @@ static int stream_read_notify(xqc_stream_t *strm, void *user_data) {
 
         if (n > 0) {
             if (ep->app_recv_cb) {
-                ep->app_recv_cb(buf, (size_t)n, ep->app_user_data);
+                ep->app_recv_cb(buf, (size_t)n, c);
             }
         } else if (fin) {
             LOG_INFO("[quic] stream %lu finished\n", (unsigned long)xqc_stream_id(strm));
@@ -357,7 +363,7 @@ static int conn_create_notify(xqc_connection_t *conn, const xqc_cid_t *cid, void
     c->conn = conn;
     if (cid) memcpy(&c->cid, cid, sizeof(c->cid));
     xqc_datagram_set_user_data(conn, ep);
-    xqc_conn_set_alp_user_data(conn, ep);
+    xqc_conn_set_alp_user_data(conn, c);
     return 0; 
 }
 static int conn_close_notify(xqc_connection_t *conn, const xqc_cid_t *cid, void *user_data, void *proto_data) { 
@@ -396,10 +402,10 @@ static void conn_handshake_finished(xqc_connection_t *conn, void *user_data, voi
     if (!ep) return;
     quic_conn_t *c = find_connection(ep, conn);
     if (c) c->connected = 1;
-    if (ep->mode == QUIC_MODE_CLIENT && !ep->datagram_mode) {
-        ep->stream = xqc_stream_create(ep->engine, &ep->cid, NULL, user_data);
-        if (ep->stream) {
-            LOG_INFO("[client-quic] stream %lu created\n", (unsigned long)xqc_stream_id(ep->stream));
+    if (c && ep->mode == QUIC_MODE_CLIENT && !ep->datagram_mode) {
+        c->stream = xqc_stream_create(ep->engine, &c->cid, NULL, c);
+        if (c->stream) {
+            LOG_INFO("[client-quic] stream %lu created\n", (unsigned long)xqc_stream_id(c->stream));
         } else {
             LOG_ERROR("[client-quic] stream creation failed\n");
         }
@@ -411,7 +417,6 @@ static int server_accept(xqc_engine_t *eng, xqc_connection_t *conn, const xqc_ci
     LOG_INFO("[server-quic] new connection accepted\n");
     quic_endpoint_t *ep = (quic_endpoint_t *)user_data;
     if (!ep) return -1;
-    xqc_conn_set_alp_user_data(conn, ep);
     xqc_datagram_set_user_data(conn, ep);
     return 0;
 }
@@ -951,10 +956,15 @@ void quic_endpoint_stop(quic_endpoint_t *ep) {
 
     quic_fec_stop(ep);
 
-    if (ep->engine && ep->conn) {
-        xqc_conn_close(ep->engine, &ep->cid);
-        xqc_engine_main_logic(ep->engine);
-        ep->conn = NULL;
+    if (ep->engine) {
+        int closing = 0;
+        for (int i = 0; i < MAX_CONNS; i++) {
+            if (ep->connections[i].conn) {
+                xqc_conn_close(ep->engine, &ep->connections[i].cid);
+                closing = 1;
+            }
+        }
+        if (closing) xqc_engine_main_logic(ep->engine);
     }
 
     if (ep->eb) {

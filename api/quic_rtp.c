@@ -274,6 +274,6 @@ void quic_rtp_datagram_read_notify(xqc_connection_t *conn, void *user_data, cons
     size_t payload_len = data_len - DGRAM_HEADER_SIZE;
 
     if (ep->app_recv_cb) {
-        ep->app_recv_cb(payload, payload_len, ep->app_user_data);
+        ep->app_recv_cb(payload, payload_len, &ep->connections[0]);
     }
 }
