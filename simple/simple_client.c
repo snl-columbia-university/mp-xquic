@@ -185,7 +185,8 @@ void ready_to_create_path_notify(const xqc_cid_t *cid, void *user_data) {
     if (!ctx) {return;}
     while(ctx->num_paths < ctx->num_local_addrs * ctx->num_peer_addrs && ctx->num_paths < MAX_PATHS) {
         uint64_t new_path_id = 0;
-        int ret = xqc_conn_create_path(ctx->engine, cid, &new_path_id, 0);
+        int ret = xqc_conn_create_path(ctx->engine, cid, &new_path_id, 0,
+                                       NULL, 0, NULL, 0);
         if (ret == XQC_OK) {
             printf("[client-multipath] created path %lu\n", new_path_id);
             ctx->num_paths++;
@@ -513,7 +514,7 @@ int main(int argc, char *argv[]) {
 
     // connect to QUIC server, using the first peer address as the initial path
     const xqc_cid_t *cidp = xqc_connect(ctx.engine, &conn_settings, NULL, 0, "localhost", 0,
-                                        &conn_ssl_config, 
+                                        &conn_ssl_config, NULL, 0,
                                         (struct sockaddr*)&ctx.peer_addrs[0], sizeof(ctx.peer_addrs[0]),
                                         "raw", &ctx);
     if (!cidp) { fprintf(stderr, "[client-quic] quic connection failed\n"); return -1; }

@@ -9,6 +9,7 @@
 #define SCHED_MODE_DRO 1
 #define SCHED_OPT_MODE SCHED_MODE_DRO
 
+<<<<<<< HEAD
 #define SCHED_MAX_PATHS         16
 #define SCHED_PATH_CAP          6
 
@@ -21,6 +22,18 @@
 
 #define SCHED_HEUR_LATENCY      1.0f
 #define SCHED_HEUR_JITTER       10.0f
+=======
+#define TARGET_LOSS 1e-4
+#define MAX_PATHS 16
+#define BETA_LATENCY 1.0f
+#define GAMMA_JITTER 10.0f
+#define ALPHA_BW 0.1f
+#define PATH_CAP 6
+
+#define DRO_GRID_STEPS 128
+#define DRO_TMAX_US 500000.0f
+#define DRO_LAMBDA 0.05f
+>>>>>>> refs/remotes/origin/greedy-optimization-sched
 
 static size_t
 xqc_optimization_multipath_scheduler_size()
@@ -48,7 +61,11 @@ static float eval_mask_cost_heuristic(xqc_path_ctx_t **paths, int count, uint32_
             
             uint64_t bw_est = xqc_send_ctl_get_est_bw(ctl);
             float bw_cost = (bw_est > 0) ? ((float)pkt_sz * 1e6f) / (float)bw_est : 1e6f;
+<<<<<<< HEAD
             total_bw += SCHED_TX_WEIGHT * bw_cost;
+=======
+            total_bw += ALPHA_BW * bw_cost;
+>>>>>>> refs/remotes/origin/greedy-optimization-sched
             
             float l = xqc_send_ctl_get_retrans_rate(ctl);
             loss *= (l < 1e-6f ? 1e-6f : l);
@@ -67,8 +84,13 @@ static float eval_mask_cost_heuristic(xqc_path_ctx_t **paths, int count, uint32_
     *out_loss = loss;
     
     // calculate final components
+<<<<<<< HEAD
     float lat_cost = SCHED_HEUR_LATENCY * (float)min_srtt;
     float jit_cost = SCHED_HEUR_JITTER * (1.0f / sum_cond);
+=======
+    float lat_cost = BETA_LATENCY * (float)min_srtt;
+    float jit_cost = GAMMA_JITTER * (1.0f / sum_cond);
+>>>>>>> refs/remotes/origin/greedy-optimization-sched
     
     if (out_lat) *out_lat = lat_cost;
     if (out_jit) *out_jit = jit_cost;
@@ -120,6 +142,7 @@ static float gammainc_reg(float k, float z) {
 
 // optimization helper (DRO)
 static float eval_mask_cost_dro(xqc_path_ctx_t **paths, int count, uint32_t mask, int pkt_sz) {
+<<<<<<< HEAD
     float tx_cost = 0.0f;
     float d_min[SCHED_MAX_PATHS], p_loss[SCHED_MAX_PATHS], k[SCHED_MAX_PATHS], theta[SCHED_MAX_PATHS], rto[SCHED_MAX_PATHS];
     int active_count = 0;
@@ -147,6 +170,22 @@ static float eval_mask_cost_dro(xqc_path_ctx_t **paths, int count, uint32_t mask
             // retransmit cost
             float path_rto = (float)ctl->ctl_srtt + 4.0f * (float)ctl->ctl_rttvar;
 
+=======
+    float expected_rtt = 0.0f, transmission_cost = 0.0f;
+    float d_min[MAX_PATHS], p_loss[MAX_PATHS], k[MAX_PATHS], theta[MAX_PATHS], rto[MAX_PATHS];
+    int active_count = 0;
+
+    // precompute gamma parameters and transmission cost
+    for (int i = 0; i < count; i++) {
+        if (mask & (1 << i)) {
+            xqc_send_ctl_t *ctl = paths[i]->path_send_ctl;
+            d_min[active_count] = (float)ctl->ctl_minrtt;
+            
+            float mu_q = (float)ctl->ctl_srtt - d_min[active_count];
+            float variance = (float)ctl->ctl_rttvar * (float)ctl->ctl_rttvar;
+            float path_rto = (float)ctl->ctl_srtt + 4.0f * (float)ctl->ctl_rttvar;
+        
+>>>>>>> refs/remotes/origin/greedy-optimization-sched
             if (path_rto < 200000.0f) path_rto = 200000.0f;
             if (path_rto > 1000000.0f) path_rto = 1000000.0f;
             if (mu_q < 1.0f) mu_q = 1.0f;
@@ -157,14 +196,21 @@ static float eval_mask_cost_dro(xqc_path_ctx_t **paths, int count, uint32_t mask
             p_loss[active_count] = xqc_send_ctl_get_retrans_rate(ctl);
             rto[active_count] = path_rto;
 
+<<<<<<< HEAD
             // transmit cost
             float path_tx_cost = (bw_est > 0) ? ((float)pkt_sz * 1e6f) / (float)bw_est : 1e6f;
             tx_cost += SCHED_TX_WEIGHT * path_tx_cost;
+=======
+            uint64_t bw_est = xqc_send_ctl_get_est_bw(ctl);
+            float bw_cost = (bw_est > 0) ? ((float)pkt_sz * 1e6f) / (float)bw_est : 1e6f;
+            transmission_cost += DRO_LAMBDA * bw_cost;
+>>>>>>> refs/remotes/origin/greedy-optimization-sched
 
             active_count++;
         }
     }
 
+<<<<<<< HEAD
     float t_start = 0.0f;
     float integration_window = SCHED_TMAX_US - t_start;
     if (integration_window <= 0.0f) {
@@ -196,6 +242,47 @@ static float eval_mask_cost_dro(xqc_path_ctx_t **paths, int count, uint32_t mask
     }
 
     return delay_cost + tx_cost;
+=======
+    float tau = FLT_MAX;
+    for (int a = 0; a < active_count; a++) {
+        float path_srtt = d_min[a] + k[a] * theta[a];
+        if (path_srtt < tau) {
+            tau = path_srtt;
+        }
+    }
+
+    tau = 0;
+
+    // Calculate dt exactly once based on tau
+    float integration_window = DRO_TMAX_US - tau;
+    if (integration_window <= 0.0f) {
+        integration_window = 1000.0f;
+    }
+    float dt = integration_window / DRO_GRID_STEPS;
+
+    float expected_tail_risk = 0.0f;
+
+    // Midpoint Riemann sum, starting from tau
+    for (int step = 0; step < DRO_GRID_STEPS; step++) {
+        float t = tau + (step + 0.5f) * dt;
+        float joint_survival = 1.0f;
+
+        for (int a = 0; a < active_count; a++) {
+            float s_i_t = 1.0f;
+            if (t > d_min[a]) {
+                float f_t = (1.0f - p_loss[a]) * gammainc_reg(k[a], (t - d_min[a]) / theta[a]);
+                s_i_t = (f_t < 1.0f) ? (1.0f - f_t) : 0.0f;
+            }
+            
+            // Multiply individual survival probabilities (assuming perfect independence)
+            joint_survival *= s_i_t;
+        }
+        
+        expected_tail_risk += joint_survival * dt;
+    }
+
+    return expected_tail_risk + transmission_cost;
+>>>>>>> refs/remotes/origin/greedy-optimization-sched
 }
 
 // unified mask evaluation dispatcher
@@ -222,7 +309,11 @@ xqc_optimization_multipath_scheduler_get_path(void *scheduler, xqc_connection_t 
     packet_out->po_experimental_redundancy_factor = 1;
     packet_out->po_experimental_redundancy_mask = 0;
 
+<<<<<<< HEAD
     xqc_path_ctx_t *paths[SCHED_MAX_PATHS], *path;
+=======
+    xqc_path_ctx_t *paths[MAX_PATHS], *path;
+>>>>>>> refs/remotes/origin/greedy-optimization-sched
     xqc_list_head_t *pos, *next;
     int count = 0, active_found = 0, cwnd_found = 0;
 
@@ -240,7 +331,11 @@ xqc_optimization_multipath_scheduler_get_path(void *scheduler, xqc_connection_t 
         if (!xqc_scheduler_check_path_can_send(path, packet_out, check_cwnd)) continue;
         cwnd_found = 1;
         
+<<<<<<< HEAD
         if (path->path_send_ctl->ctl_srtt > 0 && count < SCHED_MAX_PATHS) {
+=======
+        if (path->path_send_ctl->ctl_srtt > 0 && count < MAX_PATHS) {
+>>>>>>> refs/remotes/origin/greedy-optimization-sched
             paths[count++] = path;
         }
     }
@@ -293,6 +388,7 @@ xqc_optimization_multipath_scheduler_get_path(void *scheduler, xqc_connection_t 
                     break;
                 case SCHED_MODE_HEURISTIC:
                 default:
+<<<<<<< HEAD
                     can_add = (joint_loss > SCHED_TARGET_LOSS || best_marg < min_cost);
                     break;
             }
@@ -303,6 +399,18 @@ xqc_optimization_multipath_scheduler_get_path(void *scheduler, xqc_connection_t 
                         paths[next_idx]->path_id,
                         (SCHED_OPT_MODE == SCHED_MODE_HEURISTIC && joint_loss > SCHED_TARGET_LOSS) ? "loss_constraint" : "cost_reduction",
                         joint_loss, SCHED_TARGET_LOSS,
+=======
+                    can_add = (joint_loss > TARGET_LOSS || best_marg < min_cost);
+                    break;
+            }
+
+            if (can_add && (paths_added < PATH_CAP - 1)) {
+                xqc_log(conn->log, XQC_LOG_DEBUG, 
+                        "|opt_sched_dup| ADDED path:%ui | reason:%s | loss:%.6f (target:%.6f) | old (lat:%.1f jit:%.1f bw:%.1f = %.1f) | new (lat:%.1f jit:%.1f bw:%.1f = %.1f)|",
+                        paths[next_idx]->path_id,
+                        (SCHED_OPT_MODE == SCHED_MODE_HEURISTIC && joint_loss > TARGET_LOSS) ? "loss_constraint" : "cost_reduction",
+                        joint_loss, TARGET_LOSS,
+>>>>>>> refs/remotes/origin/greedy-optimization-sched
                         current_lat, current_jit, current_bw, min_cost,
                         best_lat, best_jit, best_bw, best_marg);
                 
@@ -311,15 +419,25 @@ xqc_optimization_multipath_scheduler_get_path(void *scheduler, xqc_connection_t 
                 min_cost = best_marg;
                 current_lat = best_lat; current_jit = best_jit; current_bw = best_bw;
                 paths_added++;
+<<<<<<< HEAD
             } else if (paths_added == SCHED_PATH_CAP - 1) {
                 xqc_log(conn->log, XQC_LOG_DEBUG, 
                         "|opt_sched_dup| SCHED_PATH_CAP met");
+=======
+            } else if (paths_added == PATH_CAP - 1) {
+                xqc_log(conn->log, XQC_LOG_DEBUG, 
+                        "|opt_sched_dup| PATH_CAP met");
+>>>>>>> refs/remotes/origin/greedy-optimization-sched
                 break;
             } else {
                 xqc_log(conn->log, XQC_LOG_DEBUG, 
                         "|opt_sched_dup| REJECTED path:%ui | old_loss:%.6f target:%.6f | old_cost:%.1f new_cost:%.1f|",
                         paths[next_idx]->path_id,
+<<<<<<< HEAD
                         joint_loss, SCHED_TARGET_LOSS, min_cost, best_marg);
+=======
+                        joint_loss, TARGET_LOSS, min_cost, best_marg);
+>>>>>>> refs/remotes/origin/greedy-optimization-sched
                 break;
             }
         }
