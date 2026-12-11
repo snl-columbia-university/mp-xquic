@@ -43,6 +43,7 @@ static int g_record_count = 0;
 static int g_remote_ack_count = 0;
 static int g_my_client_id = 1;
 static FILE *g_rtt_log_file = NULL;
+static quic_conn_t *g_conn = NULL;
 
 static double get_time_ms(void) {
     struct timespec ts;
@@ -80,9 +81,18 @@ static int parse_ip_list(const char *str, char bufs[MAX_IPS][64], const char *pt
     return count;
 }
 
-// --- Receive Callback ---
+// --- Connection & Receive Callbacks ---
 
-static void on_client_recv(const uint8_t *data, size_t len, void *user_data) {
+static void on_client_close(quic_conn_t *conn, void *user_data) {
+    (void)user_data;
+    if (g_conn == conn) {
+        g_conn = NULL;
+    }
+}
+
+static void on_client_recv(quic_conn_t *conn, const uint8_t *data, size_t len, void *user_data) {
+    (void)conn;
+    (void)user_data;
     double recv_time = get_time_ms();
 
     if (len >= sizeof(hit_ack_t)) {
@@ -187,12 +197,12 @@ void print_usage(const char *prog_name) {
 }
 
 int main(int argc, char *argv[]) {
-    const char *trace_file   = "replay_trace.csv";
-    const char *target_peer  = "client_1";
-    int peer_port            = 8000;
-    const char *scheduler    = "pmp";
-    const char *congestion   = "cubic";
-    const char *out_log_file = "rtt_results.csv";
+    const char *trace_file    = "replay_trace.csv";
+    const char *target_peer   = "client_1";
+    int peer_port             = 8000;
+    const char *scheduler     = "pmp";
+    const char *congestion    = "cubic";
+    const char *out_log_file  = "rtt_results.csv";
     const char *out_qlog_file = "client.qlog";
     const char *raw_local_ips = "127.0.0.1";
     const char *raw_peer_ips  = "127.0.0.2,127.0.0.3";
@@ -257,25 +267,17 @@ int main(int argc, char *argv[]) {
     }
     fprintf(g_rtt_log_file, "hit_id,is_mine,send_time_ms,recv_time_ms,rtt_ms\n");
 
-    quic_client_config_t config = {
-        .num_peer_addrs = num_peer_addrs,
-        .num_local_addrs = num_local_addrs,
-        .peer_port = peer_port,
-        .enable_datagram = 1,
-        .recv_cb = on_client_recv,
-        .scheduler = scheduler,
-        .congestion = congestion,
-        .enable_redundancy = 1,
-        .sendmmsg_on = 1,
-        .qlog = out_qlog_file,
-        .user_data = NULL
+    quic_endpoint_config_t ep_cfg = {
+        .mode            = QUIC_MODE_CLIENT,
+        .num_local_addrs = (size_t)num_local_addrs,
+        .sendmmsg_on     = 1,
+        .qlog            = out_qlog_file,
+        .recv_cb         = on_client_recv,
+        .on_close        = on_client_close,
+        .user_data       = NULL,
     };
-
-    for (int i = 0; i < num_peer_addrs; i++) {
-        config.peer_ips[i] = peer_ips[i];
-    }
     for (int i = 0; i < num_local_addrs; i++) {
-        config.local_ips[i] = local_ips[i];
+        ep_cfg.local_ips[i] = local_ips[i];
     }
 
     LOG_PRINT(1, "Starting QUIC Client [ID: %d | Peer: '%s']...\n", g_my_client_id, target_peer);
@@ -285,20 +287,42 @@ int main(int argc, char *argv[]) {
     for (int i = 0; i < num_peer_addrs; i++) LOG_PRINT(1, "%s ", peer_ips[i]);
     LOG_PRINT(1, "\n");
 
-    quic_endpoint_t *client = quic_client_start(&config);
+    quic_endpoint_t *client = quic_endpoint_start(&ep_cfg);
     if (!client) {
-        fprintf(stderr, "Failed to start client!\n");
+        fprintf(stderr, "Failed to start client endpoint!\n");
+        fclose(g_rtt_log_file);
+        return EXIT_FAILURE;
+    }
+
+    quic_conn_config_t conn_cfg = {
+        .num_peer_addrs    = (size_t)num_peer_addrs,
+        .peer_port         = (uint16_t)peer_port,
+        .enable_datagram   = 1,
+        .enable_redundancy = 1,
+        .scheduler         = scheduler,
+        .congestion        = congestion,
+    };
+    for (int i = 0; i < num_peer_addrs; i++) {
+        conn_cfg.peer_ips[i] = peer_ips[i];
+    }
+
+    g_conn = quic_connect(client, &conn_cfg);
+    if (!g_conn) {
+        fprintf(stderr, "Failed to initiate client connection!\n");
+        quic_endpoint_stop(client);
         fclose(g_rtt_log_file);
         return EXIT_FAILURE;
     }
 
     double deadline = get_time_ms() + CONNECTION_TIMEOUT * MAX_IPS;
-    while (!is_connected(client)) {
+    while (g_conn && !is_connected(g_conn)) {
         quic_endpoint_step(client);
         usleep(100);
 
         if (get_time_ms() >= deadline) {
             fprintf(stderr, "Handshake failed to complete.\n");
+            quic_endpoint_stop(client);
+            fclose(g_rtt_log_file);
             return EXIT_FAILURE;
         }
     }
@@ -391,7 +415,9 @@ int main(int argc, char *argv[]) {
         LOG_PRINT(2, ">>> [CLIENT SEND] hitId=%d | rel_offset=%.2fms | prep=%.2fms | srv_proc=%.2fms\n",
                   hit_id, rel_offset_ms, client_prep_ms, server_proc_ms);
 
-        quic_send(client, (const uint8_t *)&req, sizeof(req));
+        if (g_conn) {
+            quic_send(g_conn, (const uint8_t *)&req, sizeof(req));
+        }
     }
 
     fclose(f);
@@ -403,7 +429,7 @@ int main(int argc, char *argv[]) {
 
     // Process network events to catch final ACKs
     double end_wait = get_time_ms() + 3000.0;
-    while(get_time_ms() < end_wait) {
+    while (get_time_ms() < end_wait) {
         quic_endpoint_step(client);
         usleep(100);
     }

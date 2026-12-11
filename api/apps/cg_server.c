@@ -6,12 +6,12 @@
 #include <time.h>
 #include "../quic_api.h"
 
-#define MAX_IPS  16
+#define MAX_IPS 16
 #define ACK_LOOKBACK 65536
 #define MAX_PAYLOAD_MPS 1200 // Max safe QUIC datagram payload bytes per fragment
 
 // Logging levels: 0 = SILENT, 1 = SUMMARY/STATUS, 2 = FULL/VERBOSE
-static int g_verbose = 0; 
+static int g_verbose = 0;
 #define LOG_PRINT(level, fmt, ...) do { if (g_verbose >= (level)) (printf(fmt, ##__VA_ARGS__), fflush(stdout)); } while(0)
 
 // config helpers
@@ -97,6 +97,7 @@ static int g_frames_sent = 0;
 static int g_frames_skipped = 0;
 
 static quic_endpoint_t *server = NULL;
+static quic_conn_t *g_client_conn = NULL;
 
 // helpers
 static double get_time_ms(void) {
@@ -109,7 +110,7 @@ static int frames_inflight(double now_ms, app_config_t *cfg) {
     int n = 0, lo = g_frame_count - 64;
     if (lo < 0) lo = 0;
     for (int i = g_frame_count - 1; i >= lo; i--) {
-        if (g_frames[i].acked_frags < g_frames[i].total_frags && 
+        if (g_frames[i].acked_frags < g_frames[i].total_frags &&
            (now_ms - g_frames[i].frame_first_send_ms) < cfg->ack_timeout_ms) {
             n++;
         }
@@ -139,7 +140,7 @@ static int parse_ip_list(const char *str, char bufs[MAX_IPS][64], const char *pt
 }
 
 // clean-up helper
-static void free_frames() {
+static void free_frames(void) {
     for (int i = 0; i < g_frame_count; i++) {
         if (g_frames[i].frags) free(g_frames[i].frags);
     }
@@ -155,6 +156,7 @@ static int compare_doubles(const void *a, const void *b) {
     if (arg1 > arg2) return 1;
     return 0;
 }
+
 static void print_rtt_summary(void) {
     if (g_verbose < 1) return;
 
@@ -169,12 +171,15 @@ static void print_rtt_summary(void) {
         }
     }
 
+    (void)g_frames_sent;
     printf("\n=========================================\n");
     printf(" REPLAY SUMMARY\n");
     printf("=========================================\n");
     printf(" Frames Sent          : %d\n", g_frame_count);
     printf(" Frames Fully ACKed   : %d\n", count);
     printf(" Frames Lost/Partial  : %d\n", lost);
+    printf(" Frames Skipped       : %d\n", g_frames_skipped);
+    printf(" Fragments Refused    : %d\n", g_send_refused);
     printf(" Remote ACKs Received : %d\n", g_remote_ack_count);
 
     if (count > 0) {
@@ -188,8 +193,23 @@ static void print_rtt_summary(void) {
     free(rtts);
 }
 
-// recieve callback
-static void on_server_recv(const uint8_t *data, size_t len, void *user_data) {
+// connection callbacks
+static void on_server_connect(quic_conn_t *conn, void *user_data) {
+    (void)user_data;
+    g_client_conn = conn;
+}
+
+static void on_server_close(quic_conn_t *conn, void *user_data) {
+    (void)user_data;
+    if (g_client_conn == conn) {
+        g_client_conn = NULL;
+    }
+}
+
+// receive callback
+static void on_server_recv(quic_conn_t *conn, const uint8_t *data, size_t len, void *user_data) {
+    (void)conn;
+    (void)user_data;
     double recv_time = get_time_ms();
     if (len >= sizeof(wire_ack_t)) {
         const wire_ack_t *ack = (const wire_ack_t *)data;
@@ -204,12 +224,12 @@ static void on_server_recv(const uint8_t *data, size_t len, void *user_data) {
             if (g_frames[i].frame_id == ack->frame_id) {
 
                 LOG_PRINT(2, ">>> [FRAG RECIEVED] frame_id=%d frag_idx=%d frame_count=%i\n",
-                ack->frame_id, ack->frag_idx, i);
-                
-                if (ack->frag_idx < g_frames[i].total_frags && 
-                    !g_frames[i].frags[ack->frag_idx].ack_received && 
+                          ack->frame_id, ack->frag_idx, i);
+
+                if (ack->frag_idx < g_frames[i].total_frags &&
+                    !g_frames[i].frags[ack->frag_idx].ack_received &&
                     !g_frames[i].frags[ack->frag_idx].refused) {
-                    
+
                     g_frames[i].frags[ack->frag_idx].recv_time_ms = recv_time;
                     g_frames[i].frags[ack->frag_idx].ack_received = 1;
                     g_frames[i].acked_frags++;
@@ -217,10 +237,10 @@ static void on_server_recv(const uint8_t *data, size_t len, void *user_data) {
                     double frag_rtt = recv_time - g_frames[i].frags[ack->frag_idx].send_time_ms;
 
                     LOG_PRINT(2, ">>> [FRAG RECIEVED] frame_id=%d frag_idx=%d | Measured RTT: %.2f ms\n",
-                                    ack->frame_id, ack->frag_idx, frag_rtt);
+                              ack->frame_id, ack->frag_idx, frag_rtt);
 
                     if (frag_log) {
-                        fprintf(frag_log, "%d,%d,%.2f,%.2f,%.2f\n",
+                        fprintf(frag_log, "%d,%u,%.2f,%.2f,%.2f\n",
                                 ack->frame_id,
                                 ack->frag_idx,
                                 g_frames[i].frags[ack->frag_idx].send_time_ms,
@@ -233,9 +253,9 @@ static void on_server_recv(const uint8_t *data, size_t len, void *user_data) {
                     if (g_frames[i].acked_frags == g_frames[i].total_frags) {
                         g_frames[i].frame_complete_ms = recv_time;
                         double frame_rtt = recv_time - g_frames[i].frame_first_send_ms;
-                        
+
                         LOG_PRINT(2, ">>> [FRAME COMPLETE] frame_id=%d | Measured RTT: %.2f ms\n",
-                                    ack->frame_id, frame_rtt);
+                                  ack->frame_id, frame_rtt);
 
                         if (frame_log) {
                             fprintf(frame_log, "%d,%.2f,%.2f,%.2f\n",
@@ -261,7 +281,7 @@ int main(int argc, char *argv[]) {
     app_config_t cfg = {
         .verbose         = get_env_or_default_int("APP_VERBOSE", 2),
         .trace_file      = get_env_or_default("APP_TRACE_FILE", "replay_trace.csv"),
-        .port       = get_env_or_default_int("APP_LOCAL_PORT", 8000),
+        .port            = get_env_or_default_int("APP_LOCAL_PORT", 8000),
         .scheduler       = get_env_or_default("APP_SCHEDULER", "pmp"),
         .congestion      = get_env_or_default("APP_CONGESTION", "cubic"),
         .frame_log       = get_env_or_default("APP_FRAME_LOG_FILE", "sframes.csv"),
@@ -315,7 +335,7 @@ int main(int argc, char *argv[]) {
             default:  print_usage(argv[0]); return EXIT_FAILURE;
         }
     }
-    
+
     g_verbose = cfg.verbose;
 
     char local_bufs[MAX_IPS][64]; const char *local_ips[MAX_IPS];
@@ -340,41 +360,59 @@ int main(int argc, char *argv[]) {
     }
     LOG_PRINT(1, "\n");
 
-    quic_server_config_t config = {
-        .listen_port = cfg.port,
-        .num_local_addrs = num_local_addrs,
-        .enable_datagram = 1,
-        .recv_cb = on_server_recv,
-        .scheduler = cfg.scheduler,
-        .congestion = cfg.congestion,
-        .enable_redundancy = 1,
-        .sendmmsg_on = 1,
-        .rtp_encap = cfg.rtp, .rtp_pdu_set = cfg.pdu_set, .rtp_tag = cfg.rtp_tag,
-        .fec = cfg.fec,
-        .qlog = cfg.qlog,
-        .user_data = &server
+    quic_endpoint_config_t ep_cfg = {
+        .mode            = QUIC_MODE_SERVER,
+        .listen_port     = (uint16_t)cfg.port,
+        .num_local_addrs = (size_t)num_local_addrs,
+        .sendmmsg_on     = 1,
+        .qlog            = cfg.qlog,
+        .rtp = {
+            .encap   = cfg.rtp,
+            .pdu_set = cfg.pdu_set,
+            .tag     = cfg.rtp_tag,
+        },
+        .recv_cb    = on_server_recv,
+        .on_connect = on_server_connect,
+        .on_close   = on_server_close,
+        .user_data  = &server,
+        .server_conn = {
+            .enable_datagram   = 1,
+            .enable_redundancy = 1,
+            .scheduler         = cfg.scheduler,
+            .congestion        = cfg.congestion,
+            .fec               = cfg.fec,
+        },
     };
-
     for (int i = 0; i < num_local_addrs; i++) {
-        config.local_ips[i] = local_ips[i];
+        ep_cfg.local_ips[i] = local_ips[i];
     }
 
-    server = quic_server_start(&config);
+    server = quic_endpoint_start(&ep_cfg);
     if (!server) {
         fprintf(stderr, "Failed to initialize QUIC server endpoint.\n");
+        if (frame_log) fclose(frame_log);
+        if (frag_log) fclose(frag_log);
         return EXIT_FAILURE;
     }
 
-    LOG_PRINT(1, "Server running.");
+    LOG_PRINT(1, "Server running.\n");
 
-    while (!is_connected(server)) { quic_endpoint_step(server); usleep(100); }
+    while (!g_client_conn || !is_connected(g_client_conn)) {
+        quic_endpoint_step(server);
+        usleep(100);
+    }
 
-    LOG_PRINT(1, "Client connected.");
+    LOG_PRINT(1, "Client connected.\n");
 
     sleep(1);
 
     FILE *f = fopen(cfg.trace_file, "r");
-    if (!f) return EXIT_FAILURE;
+    if (!f) {
+        quic_endpoint_stop(server);
+        if (frame_log) fclose(frame_log);
+        if (frag_log) fclose(frag_log);
+        return EXIT_FAILURE;
+    }
 
     g_frames = malloc(g_max_frames * sizeof(frame_state_t));
     char line[2048];
@@ -408,12 +446,12 @@ int main(int argc, char *argv[]) {
 
         double rel_offset_ms = send_offset_ms - first_offset_ms;
         double target_time = test_start_ms + rel_offset_ms;
-        
+
         // wait until time to send frame
         while (1) {
             if (get_time_ms() >= target_time) break;
             quic_endpoint_step(server);
-            usleep(100); 
+            usleep(100);
         }
 
         // backpressure
@@ -451,14 +489,14 @@ int main(int argc, char *argv[]) {
 
         // send frags of frame in batch
         struct iovec *iovs = malloc(total_frags * sizeof(struct iovec));
-        uint8_t *sendbufs = calloc(total_frags, 1500); 
+        uint8_t *sendbufs = calloc(total_frags, 1500);
 
         size_t bytes_remaining = total_size;
         for (uint32_t i = 0; i < total_frags; i++) {
             size_t frag_len = (bytes_remaining > MAX_PAYLOAD_MPS) ? MAX_PAYLOAD_MPS : bytes_remaining;
             bytes_remaining -= frag_len;
             if (frag_len < sizeof(wire_frame_t)) frag_len = sizeof(wire_frame_t);
-            
+
             frm->frags[i].frag_idx = i;
             frm->frags[i].payload_len = (uint32_t)frag_len;
             frm->frags[i].send_time_ms = get_time_ms();
@@ -478,7 +516,7 @@ int main(int argc, char *argv[]) {
         }
 
         // send all fragments in a single call
-        int error = quic_send_msg(server, iovs, total_frags);
+        int error = g_client_conn ? quic_send_msg(g_client_conn, iovs, total_frags) : -1;
 
         if (error < 0) {
             // error

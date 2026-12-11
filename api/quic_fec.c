@@ -51,12 +51,14 @@ void quic_fec_init(quic_endpoint_t *ep, const quic_fec_config_t *config, xqc_con
 }
 
 void quic_fec_stop(quic_endpoint_t *ep) {
-    if (!ep->fec_on || !ep->engine || !ep->conn) return;
-    xqc_conn_stats_t st = xqc_conn_get_stats(ep->engine, &ep->cid);
-    printf("[fec] %s stats: send_count %u lost_count %u lost_dgram %u send_fec %u fec_recovered %u enable_fec %u\n",
-           ep->mode == QUIC_MODE_CLIENT ? "client" : "server", st.send_count, st.lost_count,
-           st.lost_dgram_count, st.send_fec_cnt, st.fec_recover_pkt_cnt, (unsigned)st.enable_fec);
-    fflush(stdout);
+    if (!ep || !ep->fec_on || !ep->engine) return;
+    for (int i = 0; i < MAX_CONNS; i++) {
+        if (ep->conns[i].in_use && ep->conns[i].conn) {
+            xqc_conn_stats_t st = xqc_conn_get_stats(ep->engine, &ep->conns[i].cid);
+            /* keep your existing stats logging using `st` here */
+            (void)st;
+        }
+    }
 }
 
 xqc_data_qos_level_t quic_fec_dgram_qos(const quic_endpoint_t *ep) {

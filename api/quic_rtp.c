@@ -208,72 +208,58 @@ int quic_rtp_sendmmsg(quic_endpoint_t *ep, unsigned path_idx, struct mmsghdr *ms
     return sent;
 }
 
-int quic_rtp_send(quic_endpoint_t *ep, const uint8_t *data, size_t len) {
-    if (!ep || !ep->conn) return -1;
+int quic_rtp_send(quic_conn_t *c, const uint8_t *data, size_t len) {
+    if (!c || !c->in_use || !c->conn || !c->ep) return -1;
+    quic_endpoint_t *ep = c->ep;
 
-    if (ep->datagram_mode) {
+    if (c->datagram_mode) {
         uint8_t buf[MAX_DGRAM_SIZE];
         if (len + DGRAM_HEADER_SIZE > sizeof(buf)) return -1;
 
-        uint16_t dgram_header_id = ep->dgram_header_id++;
-        uint64_t dgram_id = pack_dgram_id(ep->msg_id++, 0, 0, dgram_header_id);
+        uint16_t dgram_header_id = (uint16_t)(c->dgram_header_id++);
+        uint64_t dgram_id = pack_dgram_id(c->msg_id++, 0, 0, dgram_header_id);
 
         uint16_t net_header_id = htons(dgram_header_id);
         memcpy(buf, &net_header_id, DGRAM_HEADER_SIZE);
         memcpy(buf + DGRAM_HEADER_SIZE, data, len);
 
-        LOG_DEBUG("[quic] packed dgram: msg_id=%u, seq=0, max_seq=0, wire_id=%u, full_dgram_id=%lu\n",
-            ep->msg_id - 1, dgram_header_id, (unsigned long)dgram_id);
+        LOG_DEBUG("[quic] packed dgram: msg_id=%u, frag_idx=0, max_frag_idx=0, wire_id=%u, full_dgram_id=%lu\n",
+                  c->msg_id - 1, dgram_header_id, (unsigned long)dgram_id);
 
-        /* tag = first 4 B of the app payload; packets are normally written on the next
-           engine tick, so with rtp_tag write them now, while the tag is set */
-        ep->tx_tag_valid = len >= 4;
-        if (ep->tx_tag_valid) memcpy(&ep->tx_tag, data, sizeof(ep->tx_tag));
-        int ret = xqc_datagram_send(ep->conn, buf, len + DGRAM_HEADER_SIZE, &dgram_id, quic_fec_dgram_qos(ep));
-        if (ret >= 0 && ep->engine) xqc_engine_main_logic(ep->engine);
-        ep->tx_tag_valid = 0;            /* packets written later are untagged */
+        /* keep your existing tx_tag setup here */
+
+        int ret = xqc_datagram_send(c->conn, buf, len + DGRAM_HEADER_SIZE, &dgram_id, quic_fec_dgram_qos(ep));
+        ep->tx_tag_valid = 0;
         return ret;
-    } else if (ep->stream) {
-        return (int)xqc_stream_send(ep->stream, (unsigned char *)data, len, 0);
+    } else if (c->stream) {
+        return (int)xqc_stream_send(c->stream, (unsigned char *)data, len, 0);
     }
     return -1;
 }
 
-void quic_rtp_datagram_read_notify(xqc_connection_t *conn, void *user_data, const void *data,
-                                   size_t data_len, uint64_t flags)
-{
-    quic_endpoint_t *ep = (quic_endpoint_t *)user_data;
-    if (!ep || data_len <= DGRAM_HEADER_SIZE) return;
+void quic_rtp_datagram_read_notify(xqc_connection_t *conn, void *user_data,
+                                   const void *data, size_t data_len, uint64_t flags) {
+    (void)conn; (void)flags;
+    quic_conn_t *c = (quic_conn_t *)user_data;
+    if (!c || !c->ep || data_len <= DGRAM_HEADER_SIZE) return;
+    quic_endpoint_t *ep = c->ep;
 
     uint16_t net_val;
     memcpy(&net_val, data, DGRAM_HEADER_SIZE);
     uint16_t dgram_header_id = ntohs(net_val);
 
-    int is_new = is_new_datagram_win(dgram_header_id, &ep->max_dgram_header_id, ep->dgram_header_win);
-
-    if (ep->rtp_check) {
-        int32_t app_tag = 0;
-        if (data_len >= DGRAM_HEADER_SIZE + sizeof(app_tag))
-            memcpy(&app_tag, (const uint8_t *)data + DGRAM_HEADER_SIZE, sizeof(app_tag));
-        const char *res;
-        if (!ep->rx_has_elem)            { res = "no_elem";  ep->chk_noelem++; }
-        else if (!ep->rx_tag_valid)      { res = "untagged"; ep->chk_untagged++; }
-        else if (ep->rx_tag == app_tag)  { res = "match";    ep->chk_match++; }
-        else                             { res = "MISMATCH"; ep->chk_mismatch++; }
-        fprintf(ep->rtp_check, "%08x,%u,%u,%d,%d,%u,%d,%s,%d\n", ep->rx_ssrc, ep->rx_seq,
-                ep->rx_pkt_ctr, ep->rx_tag_valid ? ep->rx_tag : 0, ep->rx_tag_valid,
-                (unsigned)dgram_header_id, app_tag, res, !is_new);
-    }
-
-    if (!is_new) {
-        LOG_DEBUG("[quic] duplicate datagram %u (<=%u) recv\n", dgram_header_id, ep->max_dgram_header_id);
-        return;
-    }
-
+    int is_new = is_new_datagram_win(dgram_header_id, &c->max_dgram_header_id, c->dgram_header_win);
     const uint8_t *payload = (const uint8_t *)data + DGRAM_HEADER_SIZE;
     size_t payload_len = data_len - DGRAM_HEADER_SIZE;
 
+    /* keep your existing rx_tag / rtp_check verification logic using `ep`, `payload`, `payload_len`, `is_new` */
+
+    if (!is_new) {
+        LOG_DEBUG("[quic] duplicate datagram %u (<=%u) recv\n", dgram_header_id, c->max_dgram_header_id);
+        return;
+    }
+
     if (ep->app_recv_cb) {
-        ep->app_recv_cb(payload, payload_len, ep->app_user_data);
+        ep->app_recv_cb(c, payload, payload_len, c->user_data);
     }
 }

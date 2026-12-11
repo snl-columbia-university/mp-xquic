@@ -1,4 +1,5 @@
 #include <getopt.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,12 +31,19 @@ typedef struct __attribute__((packed)) {
 
 typedef struct {
     int active;
+    quic_conn_t *conn;
     hit_ack_t ack;
     double target_send_time_ms;
 } pending_ack_t;
 
 static quic_endpoint_t *g_server = NULL;
 static pending_ack_t g_pending_acks[MAX_PENDING] = {0};
+static volatile sig_atomic_t g_stop = 0;
+
+static void on_signal(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
 
 static double get_time_ms(void) {
     struct timespec ts;
@@ -73,9 +81,20 @@ static int parse_ip_list(const char *str, char bufs[MAX_IPS][64], const char *pt
     return count;
 }
 
-// --- Receive Callback ---
+// --- Connection & Receive Callbacks ---
 
-static void on_server_recv(const uint8_t *data, size_t len, void *user_data) {
+static void on_server_close(quic_conn_t *conn, void *user_data) {
+    (void)user_data;
+    for (int i = 0; i < MAX_PENDING; i++) {
+        if (g_pending_acks[i].active && g_pending_acks[i].conn == conn) {
+            g_pending_acks[i].active = 0;
+            g_pending_acks[i].conn = NULL;
+        }
+    }
+}
+
+static void on_server_recv(quic_conn_t *conn, const uint8_t *data, size_t len, void *user_data) {
+    (void)user_data;
     if (len >= sizeof(hit_request_t)) {
         const hit_request_t *req = (const hit_request_t *)data;
 
@@ -91,6 +110,7 @@ static void on_server_recv(const uint8_t *data, size_t len, void *user_data) {
         // Queue the ACK instead of sleeping
         for (int i = 0; i < MAX_PENDING; i++) {
             if (!g_pending_acks[i].active) {
+                g_pending_acks[i].conn = conn;
                 g_pending_acks[i].ack = ack;
                 g_pending_acks[i].target_send_time_ms = get_time_ms() + req->server_proc_ms;
                 g_pending_acks[i].active = 1;
@@ -159,17 +179,21 @@ int main(int argc, char *argv[]) {
     LOG_PRINT(1, "\n");
 
     // --- Server Endpoint Config (Port 8000) ---
-    quic_server_config_t config = {
-        .listen_port = 8000,
-        .num_local_addrs = num_local_addrs,
-        .enable_datagram = 1,
-        .recv_cb = on_server_recv,
-        .scheduler = scheduler,
-        .congestion = congestion,
-        .enable_redundancy = 1,
-        .sendmmsg_on = 1,
-        .qlog = out_qlog_file,
-        .user_data = &g_server
+    quic_endpoint_config_t config = {
+        .mode            = QUIC_MODE_SERVER,
+        .listen_port     = 8000,
+        .num_local_addrs = (size_t)num_local_addrs,
+        .sendmmsg_on     = 1,
+        .qlog            = out_qlog_file,
+        .recv_cb         = on_server_recv,
+        .on_close        = on_server_close,
+        .user_data       = &g_server,
+        .server_conn = {
+            .enable_datagram   = 1,
+            .enable_redundancy = 1,
+            .scheduler         = scheduler,
+            .congestion        = congestion,
+        },
     };
 
     for (int i = 0; i < num_local_addrs; i++) {
@@ -177,25 +201,29 @@ int main(int argc, char *argv[]) {
     }
 
     LOG_PRINT(1, "Starting QUIC Replay Server 1 on port 8000...\n");
-    g_server = quic_server_start(&config);
+    g_server = quic_endpoint_start(&config);
     if (!g_server) {
         fprintf(stderr, "Failed to start Server 1!\n");
         return EXIT_FAILURE;
     }
 
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+
     LOG_PRINT(1, "Server running. Press Ctrl+C to stop.\n");
     
     // Main Non-Blocking Loop
-    while (1) {
+    while (!g_stop) {
         if (g_server) quic_endpoint_step(g_server);
 
         double now = get_time_ms();
         for (int i = 0; i < MAX_PENDING; i++) {
             if (g_pending_acks[i].active && now >= g_pending_acks[i].target_send_time_ms) {
-                if (g_server) {
-                    quic_send(g_server, (const uint8_t *)&g_pending_acks[i].ack, sizeof(hit_ack_t));
+                if (g_server && g_pending_acks[i].conn) {
+                    quic_send(g_pending_acks[i].conn, (const uint8_t *)&g_pending_acks[i].ack, sizeof(hit_ack_t));
                 }
                 g_pending_acks[i].active = 0;
+                g_pending_acks[i].conn = NULL;
             }
         }
         

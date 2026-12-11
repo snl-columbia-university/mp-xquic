@@ -63,6 +63,11 @@ typedef struct __attribute__((packed)) {
     uint8_t status;
 } wire_ack_t;
 
+typedef struct {
+    quic_conn_t *conn;
+    wire_ack_t ack;
+} pending_ack_t;
+
 static quic_endpoint_t *g_server = NULL;
 static FILE *frag_log = NULL;
 static volatile sig_atomic_t g_stop = 0;
@@ -72,25 +77,37 @@ static void on_signal(int sig) { (void)sig; g_stop = 1; }
 
 // ack flushing 
 #define MAX_PENDING_ACKS 4096
-static wire_ack_t g_pending_acks[MAX_PENDING_ACKS];
+static pending_ack_t g_pending_acks[MAX_PENDING_ACKS];
 static int g_num_pending_acks = 0;
 
 static void flush_pending_acks(void) {
     if (g_num_pending_acks <= 0) return;
 
-    struct iovec iovs[MAX_PENDING_ACKS]; 
+    struct iovec iovs[MAX_PENDING_ACKS];
+    int i = 0;
 
-    for (int i = 0; i < g_num_pending_acks; i++) {
-        iovs[i].iov_base = &g_pending_acks[i];
-        iovs[i].iov_len = sizeof(wire_ack_t);
-    }
+    while (i < g_num_pending_acks) {
+        quic_conn_t *target = g_pending_acks[i].conn;
+        if (!target) {
+            i++;
+            continue;
+        }
 
-    int error = quic_send_msg(g_server, iovs, g_num_pending_acks);
-    
-    if (error < 0) {
-        LOG_PRINT(1, "!!! [ACK BATCH SEND FAILED] error = %d\n", error);
-    } else {
-        LOG_PRINT(2, "<<< [ACK BATCH SENT] %d acks flushed\n", g_num_pending_acks);
+        int batch = 0;
+        while (i + batch < g_num_pending_acks && g_pending_acks[i + batch].conn == target) {
+            iovs[batch].iov_base = &g_pending_acks[i + batch].ack;
+            iovs[batch].iov_len  = sizeof(wire_ack_t);
+            batch++;
+        }
+
+        int error = quic_send_msg(target, iovs, (size_t)batch);
+        if (error < 0) {
+            LOG_PRINT(1, "!!! [ACK BATCH SEND FAILED] error = %d\n", error);
+        } else {
+            LOG_PRINT(2, "<<< [ACK BATCH SENT] %d acks flushed\n", batch);
+        }
+
+        i += batch;
     }
 
     g_num_pending_acks = 0;
@@ -129,8 +146,19 @@ static double get_time_ms(void) {
     return (ts.tv_sec * 1000.0) + (ts.tv_nsec / 1000000.0);
 }
 
+// connection close callback
+static void on_server_close(quic_conn_t *conn, void *user_data) {
+    (void)user_data;
+    for (int i = 0; i < g_num_pending_acks; i++) {
+        if (g_pending_acks[i].conn == conn) {
+            g_pending_acks[i].conn = NULL;
+        }
+    }
+}
+
 // recieve callback
-static void on_server_recv(const uint8_t *data, size_t len, void *user_data) {
+static void on_server_recv(quic_conn_t *conn, const uint8_t *data, size_t len, void *user_data) {
+    (void)user_data;
     if (len >= sizeof(wire_frame_t)) {
         const wire_frame_t *frame = (const wire_frame_t *)data;
 
@@ -139,20 +167,22 @@ static void on_server_recv(const uint8_t *data, size_t len, void *user_data) {
         ack.frag_idx = frame->frag_idx;
         ack.status = 1; 
 
-        LOG_PRINT(2, ">>> [FRAG RECIEVED] frame_id=%d frag_idx=%d\n",
-                        frame->frame_id, frame->frag_idx);
+        LOG_PRINT(2, ">>> [FRAG RECIEVED] frame_id=%d frag_idx=%u\n",
+                  frame->frame_id, frame->frag_idx);
 
         if (frag_log) {
-            fprintf(frag_log, "%d,%d,%.2f\n",
+            fprintf(frag_log, "%d,%u,%.2f\n",
                     frame->frame_id,
                     frame->frag_idx,
                     get_time_ms());
             if (g_verbose >= 2) fflush(frag_log);
         }
 
-        if (g_server) {
+        if (g_server && conn) {
             if (g_num_pending_acks == MAX_PENDING_ACKS) flush_pending_acks();
-            g_pending_acks[g_num_pending_acks++] = ack;
+            g_pending_acks[g_num_pending_acks].conn = conn;
+            g_pending_acks[g_num_pending_acks].ack  = ack;
+            g_num_pending_acks++;
         }
     }
 }
@@ -237,19 +267,27 @@ int main(int argc, char *argv[]) {
     }
     LOG_PRINT(1, "\n");
 
-    quic_server_config_t config = {
-        .listen_port = cfg.local_port,
-        .num_local_addrs = num_local_addrs,
-        .enable_datagram = 1,
-        .recv_cb = on_server_recv,
-        .scheduler = cfg.scheduler,
-        .congestion = cfg.congestion,
-        .enable_redundancy = 1,
-        .sendmmsg_on = 1,
-        .rtp_encap = cfg.rtp, .rtp_pdu_set = cfg.pdu_set, .rtp_tag = cfg.rtp_tag,
-        .fec = cfg.fec,
-        .qlog = cfg.qlog,
-        .user_data = &g_server
+    quic_endpoint_config_t config = {
+        .mode            = QUIC_MODE_SERVER,
+        .listen_port     = (uint16_t)cfg.local_port,
+        .num_local_addrs = (size_t)num_local_addrs,
+        .sendmmsg_on     = 1,
+        .qlog            = cfg.qlog,
+        .rtp = {
+            .encap   = cfg.rtp,
+            .pdu_set = cfg.pdu_set,
+            .tag     = cfg.rtp_tag,
+        },
+        .recv_cb   = on_server_recv,
+        .on_close  = on_server_close,
+        .user_data = &g_server,
+        .server_conn = {
+            .enable_datagram   = 1,
+            .enable_redundancy = 1,
+            .scheduler         = cfg.scheduler,
+            .congestion        = cfg.congestion,
+            .fec               = cfg.fec,
+        },
     };
 
     for (int i = 0; i < num_local_addrs; i++) {
@@ -259,9 +297,10 @@ int main(int argc, char *argv[]) {
     frag_log = fopen(cfg.frag_log, "w");
     if (frag_log) fprintf(frag_log, "frame_id,frag_idx,recv_time_ms\n");
 
-    g_server = quic_server_start(&config);
+    g_server = quic_endpoint_start(&config);
     if (!g_server) {
         fprintf(stderr, "Failed to initialize QUIC server endpoint.\n");
+        if (frag_log) fclose(frag_log);
         return EXIT_FAILURE;
     }
 

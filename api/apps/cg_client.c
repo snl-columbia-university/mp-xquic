@@ -10,7 +10,7 @@
 #define MAX_IPS 16
 
 // Logging levels: 0 = SILENT, 1 = SUMMARY/STATUS, 2 = FULL/VERBOSE
-static int g_verbose = 0; 
+static int g_verbose = 0;
 #define LOG_PRINT(level, fmt, ...) do { if (g_verbose >= (level)) (printf(fmt, ##__VA_ARGS__), fflush(stdout)); } while(0)
 
 // config helpers
@@ -65,29 +65,30 @@ typedef struct __attribute__((packed)) {
 } wire_ack_t;
 
 static quic_endpoint_t *client = NULL;
+static quic_conn_t *conn = NULL;
 static FILE *frag_log = NULL;
 static volatile sig_atomic_t g_stop = 0;
 
 // kill capturing
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
 
-// ack flushing 
+// ack flushing
 #define MAX_PENDING_ACKS 4096
 static wire_ack_t g_pending_acks[MAX_PENDING_ACKS];
 static int g_num_pending_acks = 0;
 
 static void flush_pending_acks(void) {
-    if (g_num_pending_acks <= 0) return;
+    if (!conn || g_num_pending_acks <= 0) return;
 
-    struct iovec iovs[MAX_PENDING_ACKS]; 
+    struct iovec iovs[MAX_PENDING_ACKS];
 
     for (int i = 0; i < g_num_pending_acks; i++) {
         iovs[i].iov_base = &g_pending_acks[i];
         iovs[i].iov_len = sizeof(wire_ack_t);
     }
 
-    int error = quic_send_msg(client, iovs, g_num_pending_acks);
-    
+    int error = quic_send_msg(conn, iovs, (size_t)g_num_pending_acks);
+
     if (error < 0) {
         LOG_PRINT(1, "!!! [ACK BATCH SEND FAILED] error = %d\n", error);
     } else {
@@ -100,7 +101,7 @@ static void flush_pending_acks(void) {
 // helpers
 static int parse_ip_list(const char *str, char bufs[MAX_IPS][64], const char *ptrs[MAX_IPS]) {
     if (!str || !*str) return 0;
-    
+
     char tmp[1024];
     strncpy(tmp, str, sizeof(tmp) - 1);
     tmp[sizeof(tmp) - 1] = '\0';
@@ -110,9 +111,9 @@ static int parse_ip_list(const char *str, char bufs[MAX_IPS][64], const char *pt
     while (token && count < MAX_IPS) {
         while (*token == ' ') token++;
         char *end = token + strlen(token) - 1;
-        while (end > token && *end == ' ') { 
-            *end = '\0'; 
-            end--; 
+        while (end > token && *end == ' ') {
+            *end = '\0';
+            end--;
         }
 
         strncpy(bufs[count], token, 63);
@@ -130,28 +131,38 @@ static double get_time_ms(void) {
     return (ts.tv_sec * 1000.0) + (ts.tv_nsec / 1000000.0);
 }
 
-// recieve callback
-static void on_client_recv(const uint8_t *data, size_t len, void *user_data) {
+// connection callbacks
+static void on_client_close(quic_conn_t *c, void *user_data) {
+    (void)user_data;
+    if (conn == c) {
+        conn = NULL;
+    }
+}
+
+// receive callback
+static void on_client_recv(quic_conn_t *c, const uint8_t *data, size_t len, void *user_data) {
+    (void)c;
+    (void)user_data;
     if (len >= sizeof(wire_frame_t)) {
         const wire_frame_t *frame = (const wire_frame_t *)data;
 
         wire_ack_t ack;
         ack.frame_id = frame->frame_id;
         ack.frag_idx = frame->frag_idx;
-        ack.status = 1; 
+        ack.status = 1;
 
-        LOG_PRINT(2, ">>> [FRAG RECIEVED] frame_id=%d frag_idx=%d\n",
-                        frame->frame_id, frame->frag_idx);
+        LOG_PRINT(2, ">>> [FRAG RECIEVED] frame_id=%d frag_idx=%u\n",
+                  frame->frame_id, frame->frag_idx);
 
         if (frag_log) {
-            fprintf(frag_log, "%d,%d,%.2f\n",
+            fprintf(frag_log, "%d,%u,%.2f\n",
                     frame->frame_id,
                     frame->frag_idx,
                     get_time_ms());
             if (g_verbose >= 2) fflush(frag_log);
         }
 
-        if (client) {
+        if (conn) {
             if (g_num_pending_acks == MAX_PENDING_ACKS) flush_pending_acks();
             g_pending_acks[g_num_pending_acks++] = ack;
         }
@@ -163,10 +174,13 @@ void print_usage(const char *prog_name) {
 }
 
 int main(int argc, char *argv[]) {
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+
     app_config_t cfg = {
         .verbose         = get_env_or_default_int("APP_VERBOSE", 2),
         .trace_file      = get_env_or_default("APP_TRACE_FILE", "replay_trace.csv"),
-        .port       = get_env_or_default_int("APP_PEER_PORT", 8000),
+        .port            = get_env_or_default_int("APP_PEER_PORT", 8000),
         .scheduler       = get_env_or_default("APP_SCHEDULER", "pmp"),
         .congestion      = get_env_or_default("APP_CONGESTION", "cubic"),
         .frame_log       = get_env_or_default("APP_FRAME_LOG_FILE", "cframes.csv"),
@@ -220,7 +234,7 @@ int main(int argc, char *argv[]) {
             default:  print_usage(argv[0]); return EXIT_FAILURE;
         }
     }
-    
+
     g_verbose = cfg.verbose;
 
     char local_bufs[MAX_IPS][64]; const char *local_ips[MAX_IPS];
@@ -229,35 +243,65 @@ int main(int argc, char *argv[]) {
     char peer_bufs[MAX_IPS][64]; const char *peer_ips[MAX_IPS];
     int num_peer_addrs = parse_ip_list(cfg.raw_peer_ips, peer_bufs, peer_ips);
 
-    quic_client_config_t config = {
-        .num_peer_addrs = num_peer_addrs,
-        .num_local_addrs = num_local_addrs,
-        .peer_port = cfg.port,
-        .enable_datagram = 1,
-        .recv_cb = on_client_recv,
-        .scheduler = cfg.scheduler,
-        .congestion = cfg.congestion,
-        .enable_redundancy = 1,
-        .sendmmsg_on = 1,
-        .rtp_encap = cfg.rtp, .rtp_pdu_set = cfg.pdu_set, .rtp_tag = cfg.rtp_tag,
-        .fec = cfg.fec,
-        .qlog = cfg.qlog,
-        .user_data = NULL
+    quic_endpoint_config_t ep_cfg = {
+        .mode            = QUIC_MODE_CLIENT,
+        .num_local_addrs = (size_t)num_local_addrs,
+        .sendmmsg_on     = 1,
+        .qlog            = cfg.qlog,
+        .rtp = {
+            .encap   = cfg.rtp,
+            .pdu_set = cfg.pdu_set,
+            .tag     = cfg.rtp_tag,
+        },
+        .recv_cb   = on_client_recv,
+        .on_close  = on_client_close,
+        .user_data = NULL,
     };
-    for (int i = 0; i < num_peer_addrs; i++) config.peer_ips[i] = peer_ips[i];
-    for (int i = 0; i < num_local_addrs; i++) config.local_ips[i] = local_ips[i];
+    for (int i = 0; i < num_local_addrs; i++) {
+        ep_cfg.local_ips[i] = local_ips[i];
+    }
 
     frag_log = fopen(cfg.frag_log, "w");
     if (frag_log) fprintf(frag_log, "frame_id,frag_idx,recv_time_ms\n");
 
-    client = quic_client_start(&config);
-    if (!client) { return EXIT_FAILURE; }
+    client = quic_endpoint_start(&ep_cfg);
+    if (!client) {
+        if (frag_log) fclose(frag_log);
+        return EXIT_FAILURE;
+    }
+
+    quic_conn_config_t conn_cfg = {
+        .num_peer_addrs    = (size_t)num_peer_addrs,
+        .peer_port         = (uint16_t)cfg.port,
+        .enable_datagram   = 1,
+        .enable_redundancy = 1,
+        .scheduler         = cfg.scheduler,
+        .congestion        = cfg.congestion,
+        .fec               = cfg.fec,
+    };
+    for (int i = 0; i < num_peer_addrs; i++) {
+        conn_cfg.peer_ips[i] = peer_ips[i];
+    }
+
+    conn = quic_connect(client, &conn_cfg);
+    if (!conn) {
+        quic_endpoint_stop(client);
+        if (frag_log) fclose(frag_log);
+        return EXIT_FAILURE;
+    }
 
     LOG_PRINT(1, "Client started. Connecting to server...\n");
 
-    while (!is_connected(client)) { quic_endpoint_step(client); usleep(100); }
+    while (!g_stop && conn && !is_connected(conn)) {
+        quic_endpoint_step(client);
+        usleep(100);
+    }
 
-    while (is_connected(client)) { quic_endpoint_step(client); flush_pending_acks(); usleep(100); }
+    while (!g_stop && conn && is_connected(conn)) {
+        quic_endpoint_step(client);
+        flush_pending_acks();
+        usleep(100);
+    }
 
     quic_endpoint_stop(client);
     if (frag_log) fclose(frag_log);
