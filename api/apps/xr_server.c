@@ -31,6 +31,7 @@ typedef struct __attribute__((packed)) {
 typedef struct {
     int active;
     hit_ack_t ack;
+    xqc_connection_t *conn;
     double target_send_time_ms;
 } pending_ack_t;
 
@@ -92,6 +93,7 @@ static void on_server_recv(const uint8_t *data, size_t len, void *user_data) {
         for (int i = 0; i < MAX_PENDING; i++) {
             if (!g_pending_acks[i].active) {
                 g_pending_acks[i].ack = ack;
+                g_pending_acks[i].conn = ((quic_conn_t *)user_data)->conn;
                 g_pending_acks[i].target_send_time_ms = get_time_ms() + req->server_proc_ms;
                 g_pending_acks[i].active = 1;
                 break;
@@ -193,7 +195,7 @@ int main(int argc, char *argv[]) {
         for (int i = 0; i < MAX_PENDING; i++) {
             if (g_pending_acks[i].active && now >= g_pending_acks[i].target_send_time_ms) {
                 if (g_server) {
-                    quic_send(g_server, g_server->conn, (const uint8_t *)&g_pending_acks[i].ack, sizeof(hit_ack_t));
+                    quic_send(g_server, g_pending_acks[i].conn, (const uint8_t *)&g_pending_acks[i].ack, sizeof(hit_ack_t));
                 }
                 g_pending_acks[i].active = 0;
             }
