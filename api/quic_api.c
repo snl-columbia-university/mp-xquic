@@ -138,6 +138,23 @@ static void qlog_event_write(qlog_event_importance_t imp, const void *buf,
     }
 }
 
+static void set_pktinfo(struct msghdr *hdr, cmsg_pktinfo_t *cbuf,
+                        const struct sockaddr *local_addr, socklen_t local_addrlen)
+{
+    memset(cbuf, 0, sizeof(*cbuf));
+    hdr->msg_control    = cbuf->buf;
+    hdr->msg_controllen = sizeof(cbuf->buf);
+
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(hdr);
+    cmsg->cmsg_level = IPPROTO_IP;
+    cmsg->cmsg_type  = IP_PKTINFO;
+    cmsg->cmsg_len   = CMSG_LEN(sizeof(struct in_pktinfo));
+    if (local_addr && local_addrlen >= sizeof(struct sockaddr_in)) {
+        ((struct in_pktinfo *)CMSG_DATA(cmsg))->ipi_spec_dst =
+            ((const struct sockaddr_in *)local_addr)->sin_addr;
+    }
+}
+
 // QUIC socket callbacks
 static ssize_t write_socket(const unsigned char *buf, size_t size,
                             const struct sockaddr *peer_addr, socklen_t peer_addrlen,
@@ -161,28 +178,16 @@ static ssize_t write_socket_ex(uint64_t path_id, const unsigned char *buf, size_
     quic_endpoint_t *ep = (quic_endpoint_t *)user_data;
     if (!ep || ep->quic_fd < 0) return XQC_SOCKET_ERROR;
 
-    struct sockaddr_in local_addr = {0};
-    if (path_local_addr && path_local_addrlen >= sizeof(local_addr)) {
-        memcpy(&local_addr, path_local_addr, sizeof(local_addr));
-    }
-
     struct iovec iov = { (void *)buf, size };
-    cmsg_pktinfo_t cbuf = {0};
+    cmsg_pktinfo_t cbuf;
 
     struct msghdr msg = {
         .msg_name       = (void *)peer_addr,
         .msg_namelen    = peer_addrlen,
         .msg_iov        = &iov,
-        .msg_iovlen     = 1,
-        .msg_control    = cbuf.buf,
-        .msg_controllen = sizeof(cbuf.buf)
+        .msg_iovlen     = 1
     };
-
-    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-    cmsg->cmsg_level = IPPROTO_IP;
-    cmsg->cmsg_type  = IP_PKTINFO;
-    cmsg->cmsg_len   = CMSG_LEN(sizeof(struct in_pktinfo));
-    ((struct in_pktinfo *)CMSG_DATA(cmsg))->ipi_spec_dst = local_addr.sin_addr;
+    set_pktinfo(&msg, &cbuf, path_local_addr, path_local_addrlen);
     LOG_DEBUG("[%s-quic] write_socket_ex: calling write_socket for path_id %lu\n",
             ep->mode == QUIC_MODE_SERVER ? "server" : "client",
             (unsigned long)path_id);
@@ -232,16 +237,10 @@ static ssize_t write_mmsg_ex(uint64_t path_id,
         return XQC_SOCKET_ERROR;
     }
 
-    struct sockaddr_in local_addr = {0};
-    if (path_local_addr && path_local_addrlen >= sizeof(local_addr)) {
-        memcpy(&local_addr, path_local_addr, sizeof(local_addr));
-    }
-
     struct mmsghdr msgs[vlen];
     cmsg_pktinfo_t cbufs[vlen];
 
     memset(msgs, 0, sizeof(msgs));
-    memset(cbufs, 0, sizeof(cbufs));
 
     for (unsigned int i = 0; i < vlen; i++) {
         struct msghdr *hdr = &msgs[i].msg_hdr;
@@ -250,14 +249,7 @@ static ssize_t write_mmsg_ex(uint64_t path_id,
         hdr->msg_namelen    = peer_addrlen;
         hdr->msg_iov        = (struct iovec *)&msg_iov[i];
         hdr->msg_iovlen     = 1;
-        hdr->msg_control    = cbufs[i].buf;
-        hdr->msg_controllen = sizeof(cbufs[i].buf);
-
-        struct cmsghdr *cmsg = CMSG_FIRSTHDR(hdr);
-        cmsg->cmsg_level = IPPROTO_IP;
-        cmsg->cmsg_type  = IP_PKTINFO;
-        cmsg->cmsg_len   = CMSG_LEN(sizeof(struct in_pktinfo));
-        ((struct in_pktinfo *)CMSG_DATA(cmsg))->ipi_spec_dst = local_addr.sin_addr;
+        set_pktinfo(hdr, &cbufs[i], path_local_addr, path_local_addrlen);
     }
     
     LOG_DEBUG("[%s-quic] write_mmsg_ex: calling sendmmsg for path_id %lu (batch of %u datagrams)\n",
