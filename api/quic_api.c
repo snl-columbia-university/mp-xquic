@@ -458,8 +458,11 @@ static void datagram_read_notify(xqc_connection_t *conn, void *user_data, const 
     memcpy(&net_val, data, DGRAM_HEADER_SIZE);
     uint16_t dgram_header_id = ntohs(net_val);
 
-    if (!is_new_datagram_win(dgram_header_id, &ep->max_dgram_header_id, ep->dgram_header_win)) {
-        LOG_DEBUG("[quic] duplicate datagram %u (<=%u) recv\n", dgram_header_id, ep->max_dgram_header_id);
+    quic_conn_t *c = find_connection(ep, conn);
+    if (!c) return;
+
+    if (!is_new_datagram_win(dgram_header_id, &c->max_dgram_header_id, c->dgram_header_win)) {
+        LOG_DEBUG("[quic] duplicate datagram %u (<=%u) recv\n", dgram_header_id, c->max_dgram_header_id);
         return;
     }
 
