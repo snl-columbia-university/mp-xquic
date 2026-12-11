@@ -338,15 +338,24 @@ static int stream_write_notify(xqc_stream_t *strm, void *user_data) {
 }
 
 // QUIC connection callbacks
+static quic_conn_t *find_connection(quic_endpoint_t *ep, xqc_connection_t *conn) {
+    for (int i = 0; i < MAX_CONNS; i++) {
+        if (ep->connections[i].conn == conn) return &ep->connections[i];
+    }
+    return NULL;
+}
 static int conn_create_notify(xqc_connection_t *conn, const xqc_cid_t *cid, void *user_data, void *proto_data) { 
     LOG_INFO("[quic] connection created\n");
     quic_endpoint_t *ep = (quic_endpoint_t *)user_data;
     if (!ep) return -1;
-    ep->conn = conn;
-    ep->msg_id = 0;
-    ep->dgram_header_id = 0;
-    ep->max_dgram_header_id = 0;
-    memset(ep->dgram_header_win, 0, sizeof(ep->dgram_header_win));
+    quic_conn_t *c = find_connection(ep, NULL);
+    if (!c) {
+        LOG_ERROR("[quic] no free connection slot (MAX_CONNS %d), refusing connection\n", MAX_CONNS);
+        return -1;
+    }
+    memset(c, 0, sizeof(*c));
+    c->conn = conn;
+    if (cid) memcpy(&c->cid, cid, sizeof(c->cid));
     xqc_datagram_set_user_data(conn, ep);
     xqc_conn_set_alp_user_data(conn, ep);
     return 0; 
@@ -355,7 +364,11 @@ static int conn_close_notify(xqc_connection_t *conn, const xqc_cid_t *cid, void 
     quic_endpoint_t *ep = (quic_endpoint_t *)user_data;
     if (!ep) return 0;
 
-    if (ep->mode == QUIC_MODE_CLIENT && !ep->connected
+    quic_conn_t *c = find_connection(ep, conn);
+    int was_connected = c ? c->connected : 0;
+    if (c) memset(c, 0, sizeof(*c));
+
+    if (ep->mode == QUIC_MODE_CLIENT && !was_connected
         && ep->path_idx + 1 < ep->num_peer_addrs)
     {
         char ip[INET_ADDRSTRLEN];
@@ -375,17 +388,14 @@ static int conn_close_notify(xqc_connection_t *conn, const xqc_cid_t *cid, void 
     }
 
     LOG_INFO("[quic] connection closed\n");
-    ep->conn = NULL;
-    ep->stream = NULL;
-    ep->connected = 0;
     return 0; 
 }
 static void conn_handshake_finished(xqc_connection_t *conn, void *user_data, void *proto_data) {
     LOG_INFO("[quic] handshake finished\n");
     quic_endpoint_t *ep = (quic_endpoint_t *)user_data;
     if (!ep) return;
-    ep->conn = conn;
-    ep->connected = 1;
+    quic_conn_t *c = find_connection(ep, conn);
+    if (c) c->connected = 1;
     if (ep->mode == QUIC_MODE_CLIENT && !ep->datagram_mode) {
         ep->stream = xqc_stream_create(ep->engine, &ep->cid, NULL, user_data);
         if (ep->stream) {
@@ -401,9 +411,6 @@ static int server_accept(xqc_engine_t *eng, xqc_connection_t *conn, const xqc_ci
     LOG_INFO("[server-quic] new connection accepted\n");
     quic_endpoint_t *ep = (quic_endpoint_t *)user_data;
     if (!ep) return -1;
-    ep->conn = conn;
-    if (cid) memcpy(&ep->cid, cid, sizeof(ep->cid));
-    ep->max_dgram_header_id = 0;
     xqc_conn_set_alp_user_data(conn, ep);
     xqc_datagram_set_user_data(conn, ep);
     return 0;

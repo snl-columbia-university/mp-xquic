@@ -15,6 +15,7 @@ extern "C" {
 #define CONNECTION_TIMEOUT 10000
 
 #define MAX_PATHS 16
+#define MAX_CONNS 16
 #define DGRAM_HEADER_WIN 16384
 
 struct event_base;
@@ -30,6 +31,20 @@ typedef enum {
     QUIC_MODE_SERVER
 } quic_mode_t;
 
+#define QUIC_CONN_FIELDS \
+    xqc_connection_t *conn; \
+    xqc_stream_t *stream; \
+    xqc_cid_t cid; \
+    int connected; \
+    uint16_t msg_id; \
+    uint64_t dgram_header_id; \
+    uint16_t max_dgram_header_id; \
+    uint64_t dgram_header_win[DGRAM_HEADER_WIN / 64];
+
+typedef struct quic_conn {
+    QUIC_CONN_FIELDS
+} quic_conn_t;
+
 struct quic_endpoint {
     quic_mode_t mode;
     xqc_engine_t *engine;
@@ -40,9 +55,10 @@ struct quic_endpoint {
 
     int quic_fd;
 
-    xqc_connection_t *conn;
-    xqc_stream_t *stream;
-    xqc_cid_t cid;
+    union {
+        quic_conn_t connections[MAX_CONNS];
+        struct { QUIC_CONN_FIELDS };
+    };
 
     struct sockaddr_in peer_addrs[MAX_PATHS];
     int num_peer_addrs;
@@ -50,15 +66,9 @@ struct quic_endpoint {
     int num_local_addrs;
     int num_paths;
 
-    uint16_t msg_id;
-    uint64_t dgram_header_id;
-    uint16_t max_dgram_header_id;
-    uint64_t dgram_header_win[DGRAM_HEADER_WIN / 64];
-
     quic_recv_cb         app_recv_cb;
     void                *app_user_data;
 
-    int connected;
     int path_idx;
 
     xqc_conn_settings_t ep_conn_settings;
