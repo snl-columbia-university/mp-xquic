@@ -109,12 +109,20 @@ void quic_log(quic_log_level_t level, const char *fmt, ...);
 
 int is_new_datagram_win(uint16_t id, uint16_t *max_dgram_header_id, uint64_t *seen);
 
-static inline uint64_t pack_dgram_id(uint16_t msg_id, uint8_t seq, uint8_t max_seq, uint16_t dgram_header_id) {
-    return ((uint64_t)msg_id     << 48) |
-           ((uint64_t)seq        << 40) |
-           ((uint64_t)max_seq    << 32) |
-           ((uint64_t)dgram_header_id << 16) |
-           0x0000;
+static inline uint64_t
+pack_dgram_id(uint16_t msg_id,
+              uint8_t  seq,
+              uint8_t  max_seq,
+              uint16_t dgram_header_id,
+              uint16_t repair_count,
+              uint8_t  priority)
+{
+    return ((uint64_t)msg_id                << 48) |
+           ((uint64_t)seq                   << 40) |
+           ((uint64_t)max_seq               << 32) |
+           ((uint64_t)dgram_header_id       << 16) |
+           ((uint64_t)(repair_count & 0x0FFFU) << 4) |
+           ((uint64_t)(priority     & 0x0FU));
 }
 
 typedef struct {
