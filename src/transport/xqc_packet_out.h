@@ -23,6 +23,18 @@
 
 #define XQC_MAX_STREAM_FRAME_IN_PO  3
 
+/* datagram id (po_dgram_id) layout set by the app (pack_dgram_id in api/quic_api.h):
+ * msg_id << 48 | frag_idx << 40 | max_frag_idx << 32 | header_id << 16 | repair_count << 4 | priority
+ * repair_count (12 bits): RS repairs wanted for the message's dynamic FEC block, 0 = default
+ * ceil(k * fec_code_rate). Only the value on fragment 0 counts (the block opens there); a scheduler can also
+ * set it in get_path, which runs before FEC on each packet. priority: 4 bits, not used by the transport. */
+#define XQC_DGRAM_ID_MSG(id)                ((id) >> 48)
+#define XQC_DGRAM_ID_FRAG(id)               (((id) >> 40) & 0xff)
+#define XQC_DGRAM_ID_FRAGS(id)              ((((id) >> 32) & 0xff) + 1)
+#define XQC_DGRAM_ID_REPAIRS(id)            (((id) >> 4) & 0xfff)
+#define XQC_DGRAM_ID_PRIORITY(id)           ((id) & 0xf)
+#define XQC_DGRAM_ID_SET_REPAIRS(id, r)     (((id) & ~0xfff0ULL) | (((uint64_t)(r) & 0xfff) << 4))
+
 typedef enum {
     XQC_POF_IN_FLIGHT           = 1 << 0,
     XQC_POF_LOST                = 1 << 1,

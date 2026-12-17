@@ -109,6 +109,8 @@ void quic_log(quic_log_level_t level, const char *fmt, ...);
 
 int is_new_datagram_win(uint16_t id, uint16_t *max_dgram_header_id, uint64_t *seen);
 
+/* repair_count: RS repairs wanted for the message's dynamic FEC block (read on fragment 0), 0 = default rate;
+ * read by the transport with XQC_DGRAM_ID_* in src/transport/xqc_packet_out.h */
 static inline uint64_t
 pack_dgram_id(uint16_t msg_id,
               uint8_t  seq,

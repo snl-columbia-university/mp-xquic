@@ -374,11 +374,10 @@ xqc_fec_dynamic_block_step(xqc_connection_t *conn, xqc_packet_out_t *packet_out,
 {
     xqc_fec_ctl_t  *fec_ctl = conn->fec_ctl;
     uint64_t        dgram_id = packet_out->po_dgram_id;
-    /* datagram id layout set by the app (pack_dgram_id in api/quic_api.h):
-     * msg_id << 48 | frag_idx << 40 | max_frag_idx << 32 | header_id << 16 */
-    uint64_t        msg_id = dgram_id >> 48;
-    uint32_t        frag_idx = (dgram_id >> 40) & 0xff;
-    uint32_t        frag_num = ((dgram_id >> 32) & 0xff) + 1;
+    /* datagram id layout: see XQC_DGRAM_ID_* in xqc_packet_out.h */
+    uint64_t        msg_id = XQC_DGRAM_ID_MSG(dgram_id);
+    uint32_t        frag_idx = XQC_DGRAM_ID_FRAG(dgram_id);
+    uint32_t        frag_num = XQC_DGRAM_ID_FRAGS(dgram_id);
     uint32_t        k, r, cap, min;
     float           rate = conn->conn_settings.fec_params.fec_code_rate;
 
@@ -409,9 +408,13 @@ xqc_fec_dynamic_block_step(xqc_connection_t *conn, xqc_packet_out_t *packet_out,
         return -XQC_EFEC_NOT_SUPPORT_FEC;
     }
 
-    /* k = the whole message; r = ceil(k * rate), at least 1 and at most k */
+    /* k = the whole message; r = the repairs requested in the datagram id (e.g. by the scheduler),
+     * else ceil(k * rate); at least 1 and at most k */
     k = frag_num;
-    r = rate > 0 ? (uint32_t)(k * rate + 0.999) : 1;
+    r = XQC_DGRAM_ID_REPAIRS(dgram_id);
+    if (r == 0) {
+        r = rate > 0 ? (uint32_t)(k * rate + 0.999) : 1;
+    }
     r = xqc_max(1, xqc_min(r, xqc_min(k, XQC_REPAIR_LEN)));
     if (xqc_reed_solomon_set_block(conn, bm, k, r) != XQC_OK) {
         fec_ctl->fec_dyn_skipped_msgs++;
