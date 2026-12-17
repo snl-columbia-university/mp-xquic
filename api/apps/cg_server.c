@@ -69,8 +69,8 @@ typedef struct {
     uint32_t frag_idx;
     uint32_t payload_len;
     double send_time_ms;
-    double recv_time_ms;
-    int ack_received;
+    double recv_time_ms[MAX_CONNS];
+    uint8_t ack_received[MAX_CONNS];
     int refused;
 } frag_record_t;
 
@@ -79,9 +79,10 @@ typedef struct {
     int frame_type;
     size_t total_size_bytes;
     uint32_t total_frags;
-    uint32_t acked_frags;
+    uint32_t acked_frags[MAX_CONNS];
+    uint8_t sent[MAX_CONNS];
     double frame_first_send_ms;
-    double frame_complete_ms;
+    double frame_complete_ms[MAX_CONNS];
     frag_record_t *frags;
 } frame_state_t;
 
@@ -89,6 +90,7 @@ static frame_state_t *g_frames = NULL;
 static int g_max_frames = 1024;
 static int g_frame_count = 0;
 static int g_remote_ack_count = 0;
+static int g_conn_ack_count[MAX_CONNS];
 static FILE *frame_log = NULL;
 static FILE *frag_log = NULL;
 
@@ -109,9 +111,12 @@ static int frames_inflight(double now_ms, app_config_t *cfg) {
     int n = 0, lo = g_frame_count - 64;
     if (lo < 0) lo = 0;
     for (int i = g_frame_count - 1; i >= lo; i--) {
-        if (g_frames[i].acked_frags < g_frames[i].total_frags && 
-           (now_ms - g_frames[i].frame_first_send_ms) < cfg->ack_timeout_ms) {
-            n++;
+        if ((now_ms - g_frames[i].frame_first_send_ms) >= cfg->ack_timeout_ms) continue;
+        for (int c = 0; c < MAX_CONNS; c++) {
+            if (g_frames[i].sent[c] && g_frames[i].acked_frags[c] < g_frames[i].total_frags) {
+                n++;
+                break;
+            }
         }
     }
     return n;
@@ -159,43 +164,49 @@ static void print_rtt_summary(void) {
     if (g_verbose < 1) return;
 
     double *rtts = malloc((g_frame_count > 0 ? g_frame_count : 1) * sizeof(double));
-    int count = 0, lost = 0;
 
-    for (int i = 0; i < g_frame_count; i++) {
-        if (g_frames[i].acked_frags == g_frames[i].total_frags) {
-            rtts[count++] = g_frames[i].frame_complete_ms - g_frames[i].frame_first_send_ms;
-        } else {
-            lost++;
+    for (int c = 0; c < MAX_CONNS; c++) {
+        int sent = 0, count = 0;
+
+        for (int i = 0; i < g_frame_count; i++) {
+            if (!g_frames[i].sent[c]) continue;
+            sent++;
+            if (g_frames[i].acked_frags[c] == g_frames[i].total_frags) {
+                rtts[count++] = g_frames[i].frame_complete_ms[c] - g_frames[i].frame_first_send_ms;
+            }
         }
-    }
+        if (sent == 0) continue;
 
-    printf("\n=========================================\n");
-    printf(" REPLAY SUMMARY\n");
-    printf("=========================================\n");
-    printf(" Frames Sent          : %d\n", g_frame_count);
-    printf(" Frames Fully ACKed   : %d\n", count);
-    printf(" Frames Lost/Partial  : %d\n", lost);
-    printf(" Remote ACKs Received : %d\n", g_remote_ack_count);
+        printf("\n=========================================\n");
+        printf(" REPLAY SUMMARY (conn %d)\n", c);
+        printf("=========================================\n");
+        printf(" Frames Sent          : %d\n", sent);
+        printf(" Frames Fully ACKed   : %d\n", count);
+        printf(" Frames Lost/Partial  : %d\n", sent - count);
+        printf(" Remote ACKs Received : %d\n", g_conn_ack_count[c]);
 
-    if (count > 0) {
-        qsort(rtts, count, sizeof(double), compare_doubles);
-        printf(" Min Frame RTT        : %.2f ms\n", rtts[0]);
-        printf(" Median Frame RTT     : %.2f ms\n", rtts[count / 2]);
-        printf(" p95 Frame RTT        : %.2f ms\n", rtts[(int)(count * 0.95)]);
-        printf(" Max Frame RTT        : %.2f ms\n", rtts[count - 1]);
+        if (count > 0) {
+            qsort(rtts, count, sizeof(double), compare_doubles);
+            printf(" Min Frame RTT        : %.2f ms\n", rtts[0]);
+            printf(" Median Frame RTT     : %.2f ms\n", rtts[count / 2]);
+            printf(" p95 Frame RTT        : %.2f ms\n", rtts[(int)(count * 0.95)]);
+            printf(" Max Frame RTT        : %.2f ms\n", rtts[count - 1]);
+        }
+        printf("=========================================\n");
     }
-    printf("=========================================\n");
     free(rtts);
 }
 
-// recieve callback
 static void on_server_recv(const uint8_t *data, size_t len, void *user_data) {
     double recv_time = get_time_ms();
     if (len >= sizeof(wire_ack_t)) {
         const wire_ack_t *ack = (const wire_ack_t *)data;
 
         if (ack->frame_id < 0) return;
+        int c = (int)((quic_conn_t *)user_data - server->connections);
+        if (c < 0 || c >= MAX_CONNS) return;
         g_remote_ack_count++;
+        g_conn_ack_count[c]++;
 
         int lo = g_frame_count - ACK_LOOKBACK;
         if (lo < 0) lo = 0;
@@ -207,12 +218,12 @@ static void on_server_recv(const uint8_t *data, size_t len, void *user_data) {
                 ack->frame_id, ack->frag_idx, i);
                 
                 if (ack->frag_idx < g_frames[i].total_frags && 
-                    !g_frames[i].frags[ack->frag_idx].ack_received && 
+                    !g_frames[i].frags[ack->frag_idx].ack_received[c] && 
                     !g_frames[i].frags[ack->frag_idx].refused) {
                     
-                    g_frames[i].frags[ack->frag_idx].recv_time_ms = recv_time;
-                    g_frames[i].frags[ack->frag_idx].ack_received = 1;
-                    g_frames[i].acked_frags++;
+                    g_frames[i].frags[ack->frag_idx].recv_time_ms[c] = recv_time;
+                    g_frames[i].frags[ack->frag_idx].ack_received[c] = 1;
+                    g_frames[i].acked_frags[c]++;
 
                     double frag_rtt = recv_time - g_frames[i].frags[ack->frag_idx].send_time_ms;
 
@@ -220,29 +231,31 @@ static void on_server_recv(const uint8_t *data, size_t len, void *user_data) {
                                     ack->frame_id, ack->frag_idx, frag_rtt);
 
                     if (frag_log) {
-                        fprintf(frag_log, "%d,%d,%.2f,%.2f,%.2f\n",
+                        fprintf(frag_log, "%d,%d,%.2f,%.2f,%.2f,%d\n",
                                 ack->frame_id,
                                 ack->frag_idx,
                                 g_frames[i].frags[ack->frag_idx].send_time_ms,
                                 recv_time,
-                                frag_rtt);
+                                frag_rtt,
+                                c);
                         if (g_verbose >= 2) fflush(frag_log);
                     }
 
                     // check if frame complete
-                    if (g_frames[i].acked_frags == g_frames[i].total_frags) {
-                        g_frames[i].frame_complete_ms = recv_time;
+                    if (g_frames[i].acked_frags[c] == g_frames[i].total_frags) {
+                        g_frames[i].frame_complete_ms[c] = recv_time;
                         double frame_rtt = recv_time - g_frames[i].frame_first_send_ms;
                         
                         LOG_PRINT(2, ">>> [FRAME COMPLETE] frame_id=%d | Measured RTT: %.2f ms\n",
                                     ack->frame_id, frame_rtt);
 
                         if (frame_log) {
-                            fprintf(frame_log, "%d,%.2f,%.2f,%.2f\n",
+                            fprintf(frame_log, "%d,%.2f,%.2f,%.2f,%d\n",
                                     ack->frame_id,
                                     g_frames[i].frame_first_send_ms,
                                     recv_time,
-                                    frame_rtt);
+                                    frame_rtt,
+                                    c);
                             if (g_verbose >= 2) fflush(frame_log);
                         }
                     }
@@ -327,9 +340,9 @@ int main(int argc, char *argv[]) {
     }
 
     frame_log = fopen(cfg.frame_log, "w");
-    if (frame_log) fprintf(frame_log, "frame_id,send_time_ms,recv_time_ms,rtt_ms\n");
+    if (frame_log) fprintf(frame_log, "frame_id,send_time_ms,recv_time_ms,rtt_ms,conn\n");
     frag_log = fopen(cfg.frag_log, "w");
-    if (frag_log) fprintf(frag_log, "frame_id,frag_idx,send_time_ms,recv_time_ms,rtt_ms\n");
+    if (frag_log) fprintf(frag_log, "frame_id,frag_idx,send_time_ms,recv_time_ms,rtt_ms,conn\n");
 
     LOG_PRINT(1, "Starting QUIC ACK server on port %d...\n", cfg.port);
     LOG_PRINT(1, "  Scheduler  : %s\n", cfg.scheduler);
@@ -440,14 +453,13 @@ int main(int argc, char *argv[]) {
         }
 
         frame_state_t *frm = &g_frames[g_frame_count++];
+        memset(frm, 0, sizeof(*frm));
         frm->frame_id = frame_id;
         frm->frame_type = frame_type;
         frm->total_size_bytes = total_size;
         frm->total_frags = total_frags;
-        frm->acked_frags = 0;
         frm->frame_first_send_ms = get_time_ms();
-        frm->frame_complete_ms = 0.0;
-        frm->frags = malloc(total_frags * sizeof(frag_record_t));
+        frm->frags = calloc(total_frags, sizeof(frag_record_t));
 
         // send frags of frame in batch
         struct iovec *iovs = malloc(total_frags * sizeof(struct iovec));
@@ -462,8 +474,6 @@ int main(int argc, char *argv[]) {
             frm->frags[i].frag_idx = i;
             frm->frags[i].payload_len = (uint32_t)frag_len;
             frm->frags[i].send_time_ms = get_time_ms();
-            frm->frags[i].recv_time_ms = 0.0;
-            frm->frags[i].ack_received = 0;
             frm->frags[i].refused = 0;
 
             uint8_t *sendbuf = sendbufs + (i * 1500);
@@ -482,7 +492,10 @@ int main(int argc, char *argv[]) {
         for (int c = 0; c < MAX_CONNS; c++) {
             quic_conn_t *qc = &server->connections[c];
             if (!qc->conn || !qc->connected) continue;
-            if (quic_send_msg(server, qc->conn, iovs, total_frags) >= 0) error = 0;
+            if (quic_send_msg(server, qc->conn, iovs, total_frags) >= 0) {
+                frm->sent[c] = 1;
+                error = 0;
+            }
         }
 
         if (error < 0) {
