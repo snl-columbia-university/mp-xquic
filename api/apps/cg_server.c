@@ -478,7 +478,12 @@ int main(int argc, char *argv[]) {
         }
 
         // send all fragments in a single call
-        int error = quic_send_msg(server, server->conn, iovs, total_frags);
+        int error = -1;
+        for (int c = 0; c < MAX_CONNS; c++) {
+            quic_conn_t *qc = &server->connections[c];
+            if (!qc->conn || !qc->connected) continue;
+            if (quic_send_msg(server, qc->conn, iovs, total_frags) >= 0) error = 0;
+        }
 
         if (error < 0) {
             // error
