@@ -236,6 +236,7 @@ set(
     "src/transport/scheduler/xqc_scheduler_proactive_singlepath.c"
     "src/transport/scheduler/xqc_scheduler_optimization_multipath.c"
     "src/transport/scheduler/xqc_scheduler_biphony.c"    
+    "src/transport/scheduler/xqc_scheduler_dp.c"
 )
 
 if(XQC_ENABLE_MP_INTEROP)

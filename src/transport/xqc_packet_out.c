@@ -487,6 +487,14 @@ xqc_write_one_repair_packet(xqc_connection_t *conn, xqc_int_t fss_esi, xqc_int_t
         return NULL;
     }
 
+    if (conn->conn_settings.fec_params.fec_dynamic_block
+    && conn->conn_settings.fec_params.fec_encoder_scheme == XQC_REED_SOLOMON_CODE
+    && conn->fec_ctl->fec_send_blk_k[bm_idx] > 0)
+    {
+        uint64_t blk_msg = conn->fec_ctl->fec_send_blk_msg[bm_idx];
+        packet_out->po_dgram_id = XQC_DGRAM_ID_SET_MSG(packet_out->po_dgram_id, blk_msg);
+    }
+
     conn->fec_ctl->fec_send_repair_num_total++;
 
     return packet_out;

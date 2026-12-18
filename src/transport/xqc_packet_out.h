@@ -34,6 +34,7 @@
 #define XQC_DGRAM_ID_REPAIRS(id)            (((id) >> 4) & 0xfff)
 #define XQC_DGRAM_ID_PRIORITY(id)           ((id) & 0xf)
 #define XQC_DGRAM_ID_SET_REPAIRS(id, r)     (((id) & ~0xfff0ULL) | (((uint64_t)(r) & 0xfff) << 4))
+#define XQC_DGRAM_ID_SET_MSG(id, msg)        (((id) & ~0xffff000000000000ULL) | (((uint64_t)(msg) & 0xffffULL) << 48))
 
 typedef enum {
     XQC_POF_IN_FLIGHT           = 1 << 0,

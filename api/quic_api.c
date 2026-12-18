@@ -77,6 +77,7 @@ static xqc_scheduler_callback_t get_scheduler_cb(const char *name) {
     if (strcmp(name, "bi") == 0) return xqc_biphony_scheduler_cb;
     if (strcmp(name, "bfec") == 0) return xqc_backup_fec_scheduler_cb;
     if (strcmp(name, "rspread") == 0) return xqc_repair_spread_scheduler_cb;
+    if (strcmp(name, "dp") == 0) return xqc_dp_scheduler_cb;
     return xqc_minrtt_scheduler_cb;
 }
 
