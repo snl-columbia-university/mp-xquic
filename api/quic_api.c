@@ -91,6 +91,16 @@ static xqc_cong_ctrl_callback_t get_cong_ctrl_cb(const char *name) {
     return xqc_cubic_cb;
 }
 
+bool quic_scheduler_is_known(const char *name) {
+    return name && (strcmp(name, "minrtt") == 0
+        || get_scheduler_cb(name).xqc_scheduler_get_path != xqc_minrtt_scheduler_cb.xqc_scheduler_get_path);
+}
+
+bool quic_congestion_is_known(const char *name) {
+    return name && (strcmp(name, "cubic") == 0
+        || get_cong_ctrl_cb(name).xqc_cong_ctl_init != xqc_cubic_cb.xqc_cong_ctl_init);
+}
+
 int is_new_datagram_win(uint16_t id, uint16_t *max_dgram_header_id, uint64_t *seen) {
 #define SEEN_BIT(i) (seen[((i) % DGRAM_HEADER_WIN) / 64] & (1ULL << ((i) % 64)))
 #define SEEN_SET(i) (seen[((i) % DGRAM_HEADER_WIN) / 64] |= (1ULL << ((i) % 64)))

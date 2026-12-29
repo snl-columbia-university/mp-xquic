@@ -1,6 +1,7 @@
 #ifndef QUIC_API_H
 #define QUIC_API_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -243,6 +244,13 @@ void quic_endpoint_step(quic_endpoint_t *ep);
  * 1 once the handshake has completed, 0 before that and after a close.
  */
 int is_connected(quic_endpoint_t *ep);
+
+/**
+ * 1 if name is a scheduler / congestion control that the start functions know. They silently
+ * replace an unknown name by minrtt / cubic.
+ */
+bool quic_scheduler_is_known(const char *name);
+bool quic_congestion_is_known(const char *name);
 
 #ifdef __cplusplus
 }
