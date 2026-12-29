@@ -82,6 +82,7 @@ struct quic_endpoint {
     uint64_t chk_match, chk_mismatch, chk_untagged, chk_noelem;
 
     int fec_on;
+    int fec_protect_all;
     uint32_t fec_standby_mask;  /* bit i: path index i is created as standby */
 };
 
@@ -135,6 +136,7 @@ typedef struct {
     const char *standby_paths;  /* client: path indexes to create as standby, e.g. "3,4,5" */
     int dynamic;                /* rs only: 1 = one block per message (k = fragments), block = cap on k (default 128) */
     int min_frags;              /* with dynamic: messages with fewer fragments go without FEC (default 0: every message) */
+    int protect_all;            /* 1 = request FEC for every datagram; for schedulers that do not do it themselves, like bfec */
 } quic_fec_config_t;
 
 typedef struct {

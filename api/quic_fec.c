@@ -5,11 +5,14 @@
 #include <string.h>
 
 // FEC for datagrams, using xquic's FEC framework (xqc_fec.c). Off unless config->scheme is set.
-// Both ends must use the same scheme. Repairs protect datagrams sent at QoS 3-6, so with FEC on
-// the datagram sends use NORMAL instead of HIGHEST.
+// Both ends must use the same scheme. This only makes FEC available: datagrams are sent at QoS
+// HIGHEST, which xquic does not protect, and our schedulers that use FEC (dp, rspread) set
+// XQC_POF_USE_FEC on the packets they want protected. xquic's own schedulers (bfec) leave that to
+// the application, which sets config->protect_all to send datagrams at QoS NORMAL, protected.
 
 void quic_fec_init(quic_endpoint_t *ep, const quic_fec_config_t *config, xqc_conn_settings_t *cs) {
     ep->fec_on = 0;
+    ep->fec_protect_all = 0;
     ep->fec_standby_mask = 0;
     if (!config || !config->scheme || !*config->scheme) return;
 
@@ -43,6 +46,7 @@ void quic_fec_init(quic_endpoint_t *ep, const quic_fec_config_t *config, xqc_con
         }
     }
     ep->fec_on = 1;
+    ep->fec_protect_all = config->protect_all;
     printf("[fec] %s enabled: scheme=%s block=%d%s rate=%.3f mp=%s standby_mask=0x%x\n",
            ep->mode == QUIC_MODE_CLIENT ? "client" : "server", v,
            (int)cs->fec_params.fec_max_symbol_num_per_block,
@@ -70,7 +74,7 @@ void quic_fec_stop(quic_endpoint_t *ep) {
 }
 
 xqc_data_qos_level_t quic_fec_dgram_qos(const quic_endpoint_t *ep) {
-    return ep->fec_on ? XQC_DATA_QOS_NORMAL : XQC_DATA_QOS_HIGHEST;
+    return ep->fec_protect_all ? XQC_DATA_QOS_NORMAL : XQC_DATA_QOS_HIGHEST;
 }
 
 int quic_fec_path_standby(const quic_endpoint_t *ep, int idx) {
