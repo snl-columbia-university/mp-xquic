@@ -21,6 +21,7 @@
 #include <sys/socket.h>
 
 #define MAX_BATCH_SIZE 128
+#define MAX_GROUP_SIZE 32   // dp can take over a second to plan a message of 100 fragments
 
 #define PATH_PROBE_INTERVAL_US 100000
 
@@ -896,7 +897,17 @@ int quic_send(quic_endpoint_t *ep, const uint8_t *data, size_t len) {
     }
     return -1;
 }
-int quic_send_msg(quic_endpoint_t *ep, struct iovec *iov, size_t iov_size) {
+// how many datagrams, from the first one, have the same number, up to MAX_GROUP_SIZE
+static size_t group_length(const int32_t *groups, size_t count) {
+    size_t length = 1;
+    while (length < count && length < MAX_GROUP_SIZE && groups[length] == groups[0]) length++;
+    return length;
+}
+
+// Sends each iov[i] in its own datagram. groups[i] says which message the datagram belongs to:
+// consecutive datagrams with the same number form one message, of up to MAX_GROUP_SIZE datagrams.
+// If groups is NULL, all the datagrams form one message.
+static int send_batch(quic_endpoint_t *ep, struct iovec *iov, size_t iov_size, const int32_t *groups) {
     if (!ep || !ep->conn || !iov || iov_size == 0) return -1;
 
     if (ep->datagram_mode) {
@@ -909,25 +920,29 @@ int quic_send_msg(quic_endpoint_t *ep, struct iovec *iov, size_t iov_size) {
         uint64_t out_dgram_ids[MAX_BATCH_SIZE];
         static __thread uint8_t buf[MAX_BATCH_SIZE][MAX_DGRAM_SIZE]; 
 
-        uint16_t batch_msg_id = ep->msg_id++;
-        uint8_t max_frag_idx = (uint8_t)(iov_size - 1);
+        for (size_t msg_start = 0, msg_len; msg_start < iov_size; msg_start += msg_len) {
+            msg_len = groups ? group_length(groups + msg_start, iov_size - msg_start) : iov_size;
+            uint16_t batch_msg_id = ep->msg_id++;
+            uint8_t max_frag_idx = (uint8_t)(msg_len - 1);
 
-        for (size_t i = 0; i < iov_size; i++) {
-            size_t len = iov[i].iov_len;
-            if (len + DGRAM_HEADER_SIZE > MAX_DGRAM_SIZE) return -1;
+            for (size_t frag_idx = 0; frag_idx < msg_len; frag_idx++) {
+                size_t i = msg_start + frag_idx;
+                size_t len = iov[i].iov_len;
+                if (len + DGRAM_HEADER_SIZE > MAX_DGRAM_SIZE) return -1;
 
-            uint16_t dgram_header_id = ep->dgram_header_id++;
-            out_dgram_ids[i] = pack_dgram_id(batch_msg_id, (uint8_t)i, max_frag_idx, dgram_header_id, 0, 0);
+                uint16_t dgram_header_id = ep->dgram_header_id++;
+                out_dgram_ids[i] = pack_dgram_id(batch_msg_id, (uint8_t)frag_idx, max_frag_idx, dgram_header_id, 0, 0);
 
-            uint16_t net_wire_id = htons(dgram_header_id);
-            memcpy(buf[i], &net_wire_id, DGRAM_HEADER_SIZE);
-            memcpy(buf[i] + DGRAM_HEADER_SIZE, iov[i].iov_base, len);
+                uint16_t net_wire_id = htons(dgram_header_id);
+                memcpy(buf[i], &net_wire_id, DGRAM_HEADER_SIZE);
+                memcpy(buf[i] + DGRAM_HEADER_SIZE, iov[i].iov_base, len);
 
-            LOG_DEBUG("[quic] packed dgram: msg_id=%u, frag_idx=%u, max_frag_idx=%u, wire_id=%u, full_dgram_id=%lu\n", 
-                batch_msg_id, (unsigned int)i, (unsigned int)(iov_size - 1), dgram_header_id, (unsigned long)out_dgram_ids[i]);
+                LOG_DEBUG("[quic] packed dgram: msg_id=%u, frag_idx=%u, max_frag_idx=%u, wire_id=%u, full_dgram_id=%lu\n",
+                    batch_msg_id, (unsigned int)frag_idx, (unsigned int)max_frag_idx, dgram_header_id, (unsigned long)out_dgram_ids[i]);
 
-            batch_iov[i].iov_base = buf[i];
-            batch_iov[i].iov_len  = len + DGRAM_HEADER_SIZE;
+                batch_iov[i].iov_base = buf[i];
+                batch_iov[i].iov_len  = len + DGRAM_HEADER_SIZE;
+            }
         }
 
         size_t sent_cnt = 0;
@@ -945,6 +960,20 @@ int quic_send_msg(quic_endpoint_t *ep, struct iovec *iov, size_t iov_size) {
     }
 
     return -1;
+}
+
+int quic_send_msg(quic_endpoint_t *ep, struct iovec *iov, size_t iov_size) {
+    return send_batch(ep, iov, iov_size, NULL);
+}
+
+int quic_send_msgs(quic_endpoint_t *ep, struct iovec *iov, size_t iov_size, const int32_t *groups) {
+    int ret = 0;
+    for (size_t i = 0; i < iov_size; i += MAX_BATCH_SIZE) {
+        size_t count = iov_size - i < MAX_BATCH_SIZE ? iov_size - i : MAX_BATCH_SIZE;
+        int error = send_batch(ep, iov + i, count, groups + i);
+        if (error < 0) ret = error;
+    }
+    return ret;
 }
 
 void quic_endpoint_stop(quic_endpoint_t *ep) {

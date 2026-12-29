@@ -220,6 +220,14 @@ int quic_send(quic_endpoint_t *ep, const uint8_t *data, size_t len);
 int quic_send_msg(quic_endpoint_t *ep, struct iovec *iov, size_t iov_size);
 
 /**
+ * Send several messages in one call. Each iov[i] is sent in its own datagram, and groups[i] says which
+ * message it belongs to: consecutive datagrams with the same number form one message, which is
+ * scheduled and protected with FEC as a unit. For acks, the number is the id of the acked frame.
+ * Messages of more than 32 datagrams are split.
+ */
+int quic_send_msgs(quic_endpoint_t *ep, struct iovec *iov, size_t iov_size, const int32_t *groups);
+
+/**
  * Stop endpoint event loop and free resources.
  */
 void quic_endpoint_stop(quic_endpoint_t *ep);
