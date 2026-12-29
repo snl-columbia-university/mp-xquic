@@ -184,7 +184,7 @@ dp_compute_path_drop_probs(xqc_path_ctx_t *path, int pkt_sz, int cap, double *ou
     double gamma_k = (mu_q * mu_q) / variance;
     double gamma_theta = variance / mu_q;
 
-    double base_loss = (double)xqc_send_ctl_get_retrans_rate(ctl);
+    double base_loss = (double)xqc_send_ctl_get_loss_rate(ctl);
     if (base_loss < DP_MIN_LOSS) base_loss = DP_MIN_LOSS;
     if (base_loss > DP_MAX_LOSS) base_loss = DP_MAX_LOSS;
 

@@ -1824,6 +1824,17 @@ xqc_send_ctl_get_retrans_rate(xqc_send_ctl_t *send_ctl)
 }
 
 float
+xqc_send_ctl_get_loss_rate(xqc_send_ctl_t *send_ctl)
+{
+    if (send_ctl->ctl_send_count <= 0) {
+        return 0.0f;
+
+    } else {
+        return (float)send_ctl->ctl_lost_pkts_number / send_ctl->ctl_send_count;
+    }
+}
+
+float
 xqc_send_ctl_get_spurious_loss_rate(xqc_send_ctl_t *send_ctl)
 {
     if (send_ctl->ctl_send_count <= 0) {
