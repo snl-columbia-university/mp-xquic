@@ -138,10 +138,10 @@ typedef struct {
 } quic_fec_config_t;
 
 typedef struct {
-    const char *local_ips[4];
+    const char *local_ips[MAX_PATHS];
     size_t num_local_addrs;
     
-    const char *peer_ips[4];
+    const char *peer_ips[MAX_PATHS];
     size_t num_peer_addrs;
     uint16_t peer_port;         /* Default: 8000 */
 
@@ -173,7 +173,7 @@ typedef struct {
     const char *cert_file;      /* Default: "server.crt" */
     const char *key_file;       /* Default: "server.key" */
 
-    const char *local_ips[4];
+    const char *local_ips[MAX_PATHS];
     size_t num_local_addrs;
 
     int enable_datagram;        /* 1 = Datagram mode, 0 = Stream mode */
