@@ -128,7 +128,6 @@ static void quic_log_write(xqc_log_level_t lvl, const void *buf, size_t size, vo
     if (ep && ep->qlog_file && buf && size > 0) {
         fwrite(buf, 1, size, ep->qlog_file);
         fputc('\n', ep->qlog_file);
-        fflush(ep->qlog_file);
     }
 }
 static void qlog_event_write(qlog_event_importance_t imp, const void *buf, 
@@ -138,7 +137,6 @@ static void qlog_event_write(qlog_event_importance_t imp, const void *buf,
     if (ep && ep->qlog_file && buf && size > 0) {
         fwrite(buf, 1, size, ep->qlog_file);
         fputc('\n', ep->qlog_file);
-        fflush(ep->qlog_file);
     }
 }
 
