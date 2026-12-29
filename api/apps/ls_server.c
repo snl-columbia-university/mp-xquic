@@ -79,13 +79,15 @@ static void flush_pending_acks(void) {
     if (g_num_pending_acks <= 0) return;
 
     struct iovec iovs[MAX_PENDING_ACKS]; 
+    int32_t frame_ids[MAX_PENDING_ACKS];
 
     for (int i = 0; i < g_num_pending_acks; i++) {
         iovs[i].iov_base = &g_pending_acks[i];
         iovs[i].iov_len = sizeof(wire_ack_t);
+        frame_ids[i] = g_pending_acks[i].frame_id;
     }
 
-    int error = quic_send_msg(server, iovs, g_num_pending_acks);
+    int error = quic_send_msgs(server, iovs, g_num_pending_acks, frame_ids);
     
     if (error < 0) {
         LOG_PRINT(1, "!!! [ACK BATCH SEND FAILED] error = %d\n", error);
