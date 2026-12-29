@@ -234,12 +234,12 @@ xqc_log_TRA_PACKET_SENT_callback(xqc_log_t *log, const char *func, xqc_connectio
     if (with_pn) {
         xqc_qlog_implement(log, TRA_PACKET_SENT, func,
                         "|<==|conn:%p|path_id:%ui|pkt_pns:%d|pkt_type:%s|pkt_num:%ui|size:%d|frame_flag:%s|"
-                        "sent:%z|inflight:%ud|now:%ui|stream_id:%ui|stream_offset:%ui|",
+                        "sent:%z|inflight:%ud|now:%ui|stream_id:%ui|stream_offset:%ui|dgram_id:%ui|",
                         conn, path->path_id, packet_out->po_pkt.pkt_pns, 
                         xqc_pkt_type_2_str(packet_out->po_pkt.pkt_type), packet_out->po_pkt.pkt_num,
                         packet_out->po_used_size, xqc_frame_type_2_str(log->engine, packet_out->po_frame_types),
                         sent, path->path_send_ctl->ctl_bytes_in_flight, send_time, 
-                        packet_out->po_stream_id, packet_out->po_stream_offset);
+                        packet_out->po_stream_id, packet_out->po_stream_offset, packet_out->po_dgram_id);
     } else {
         xqc_qlog_implement(log, TRA_PACKET_SENT, func,
                        "|<==|conn:%p|path_id:%ui|pkt_type:%s|pkt_pns:%d|frame_flag:%s|size:%ud|sent:%z|",

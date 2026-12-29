@@ -129,7 +129,6 @@ static void quic_log_write(xqc_log_level_t lvl, const void *buf, size_t size, vo
     if (ep && ep->qlog_file && buf && size > 0) {
         fwrite(buf, 1, size, ep->qlog_file);
         fputc('\n', ep->qlog_file);
-        fflush(ep->qlog_file);
     }
 }
 static void qlog_event_write(qlog_event_importance_t imp, const void *buf, 
@@ -139,7 +138,6 @@ static void qlog_event_write(qlog_event_importance_t imp, const void *buf,
     if (ep && ep->qlog_file && buf && size > 0) {
         fwrite(buf, 1, size, ep->qlog_file);
         fputc('\n', ep->qlog_file);
-        fflush(ep->qlog_file);
     }
 }
 
@@ -441,6 +439,11 @@ void ready_to_create_path_notify(const xqc_cid_t *cid, void *user_data) {
             LOG_INFO("[client-multipath] created path %lu: %s -> %s:%u\n",
                      new_path_id, local_ip, peer_ip, ntohs(peer->sin_port));
             ep->num_paths++;
+        } else if (ret == -XQC_EMP_NO_AVAIL_PATH_ID) {
+            /* Not a failure. Each path needs an unused connection id from each side, and the two sides
+             * issue them gradually, so the first calls cannot open every path. xquic calls this function
+             * again when more ids arrive, and the loop resumes from path num_paths. */
+            break;
         } else {
             LOG_ERROR("[client-multipath] failed to create path for address %d: %d\n", ep->num_paths, ret);
             break;

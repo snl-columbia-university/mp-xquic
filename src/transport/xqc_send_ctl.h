@@ -266,7 +266,11 @@ xqc_usec_t xqc_send_ctl_get_earliest_loss_time(xqc_send_ctl_t *send_ctl, xqc_pkt
 
 xqc_usec_t xqc_send_ctl_get_srtt(xqc_send_ctl_t *send_ctl);
 
+/* misses lost datagrams, which are not retransmitted; see xqc_send_ctl_get_loss_rate */
 float xqc_send_ctl_get_retrans_rate(xqc_send_ctl_t *send_ctl);
+
+/* packets declared lost, datagrams included, over packets sent */
+float xqc_send_ctl_get_loss_rate(xqc_send_ctl_t *send_ctl);
 
 float xqc_send_ctl_get_spurious_loss_rate(xqc_send_ctl_t *send_ctl);
 
