@@ -530,63 +530,12 @@ target_link_libraries(
 )
 
 add_executable(
-    ls_client
-    "api/apps/ls_client.c"
+    xquic_replay
+    "api/apps/xquic_replay.c"
 )
 
 target_link_libraries(
-    ls_client
-    PRIVATE
-    quic_api
-    xquic-static
-    ${SSL_LIB_PATH}
-    ${LIBEVENT_LIB}
-    -lpthread
-    -lstdc++
-    -lm
-)
-
-add_executable(
-    ls_server
-    "api/apps/ls_server.c"
-)
-
-target_link_libraries(
-    ls_server
-    PRIVATE
-    quic_api
-    xquic-static
-    ${SSL_LIB_PATH}
-    ${LIBEVENT_LIB}
-    -lpthread
-    -lstdc++
-    -lm
-)
-
-add_executable(
-    cg_client
-    "api/apps/cg_client.c"
-)
-
-target_link_libraries(
-    cg_client
-    PRIVATE
-    quic_api
-    xquic-static
-    ${SSL_LIB_PATH}
-    ${LIBEVENT_LIB}
-    -lpthread
-    -lstdc++
-    -lm
-)
-
-add_executable(
-    cg_server
-    "api/apps/cg_server.c"
-)
-
-target_link_libraries(
-    cg_server
+    xquic_replay
     PRIVATE
     quic_api
     xquic-static

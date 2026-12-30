@@ -50,7 +50,7 @@ static float eval_mask_cost_heuristic(xqc_path_ctx_t **paths, int count, uint32_
             float bw_cost = (bw_est > 0) ? ((float)pkt_sz * 1e6f) / (float)bw_est : 1e6f;
             total_bw += SCHED_TX_WEIGHT * bw_cost;
             
-            float l = xqc_send_ctl_get_retrans_rate(ctl);
+            float l = xqc_send_ctl_get_loss_rate(ctl);
             loss *= (l < 1e-6f ? 1e-6f : l);
         }
     }
@@ -154,7 +154,7 @@ static float eval_mask_cost_dro(xqc_path_ctx_t **paths, int count, uint32_t mask
 
             k[active_count] = (mu_q * mu_q) / variance;
             theta[active_count] = variance / mu_q;
-            p_loss[active_count] = xqc_send_ctl_get_retrans_rate(ctl);
+            p_loss[active_count] = xqc_send_ctl_get_loss_rate(ctl);
             rto[active_count] = path_rto;
 
             // transmit cost

@@ -1,6 +1,7 @@
 #ifndef QUIC_API_H
 #define QUIC_API_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -82,6 +83,7 @@ struct quic_endpoint {
     uint64_t chk_match, chk_mismatch, chk_untagged, chk_noelem;
 
     int fec_on;
+    int fec_protect_all;
     uint32_t fec_standby_mask;  /* bit i: path index i is created as standby */
 };
 
@@ -135,13 +137,14 @@ typedef struct {
     const char *standby_paths;  /* client: path indexes to create as standby, e.g. "3,4,5" */
     int dynamic;                /* rs only: 1 = one block per message (k = fragments), block = cap on k (default 128) */
     int min_frags;              /* with dynamic: messages with fewer fragments go without FEC (default 0: every message) */
+    int protect_all;            /* 1 = request FEC for every datagram; for schedulers that do not do it themselves, like bfec */
 } quic_fec_config_t;
 
 typedef struct {
-    const char *local_ips[4];
+    const char *local_ips[MAX_PATHS];
     size_t num_local_addrs;
     
-    const char *peer_ips[4];
+    const char *peer_ips[MAX_PATHS];
     size_t num_peer_addrs;
     uint16_t peer_port;         /* Default: 8000 */
 
@@ -173,7 +176,7 @@ typedef struct {
     const char *cert_file;      /* Default: "server.crt" */
     const char *key_file;       /* Default: "server.key" */
 
-    const char *local_ips[4];
+    const char *local_ips[MAX_PATHS];
     size_t num_local_addrs;
 
     int enable_datagram;        /* 1 = Datagram mode, 0 = Stream mode */
@@ -220,6 +223,14 @@ int quic_send(quic_endpoint_t *ep, const uint8_t *data, size_t len);
 int quic_send_msg(quic_endpoint_t *ep, struct iovec *iov, size_t iov_size);
 
 /**
+ * Send several messages in one call. Each iov[i] is sent in its own datagram, and groups[i] says which
+ * message it belongs to: consecutive datagrams with the same number form one message, which is
+ * scheduled and protected with FEC as a unit. For acks, the number is the id of the acked frame.
+ * Messages of more than 32 datagrams are split.
+ */
+int quic_send_msgs(quic_endpoint_t *ep, struct iovec *iov, size_t iov_size, const int32_t *groups);
+
+/**
  * Stop endpoint event loop and free resources.
  */
 void quic_endpoint_stop(quic_endpoint_t *ep);
@@ -233,6 +244,13 @@ void quic_endpoint_step(quic_endpoint_t *ep);
  * 1 once the handshake has completed, 0 before that and after a close.
  */
 int is_connected(quic_endpoint_t *ep);
+
+/**
+ * 1 if name is a scheduler / congestion control that the start functions know. They silently
+ * replace an unknown name by minrtt / cubic.
+ */
+bool quic_scheduler_is_known(const char *name);
+bool quic_congestion_is_known(const char *name);
 
 #ifdef __cplusplus
 }
