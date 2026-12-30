@@ -51,6 +51,7 @@ typedef struct {
     uint8_t     target_k;
     uint16_t    total_planned;
     uint16_t    fec_packets;
+    uint8_t     use_fec;
     uint16_t    dispatch_cursor;
     uint8_t     num_paths;
     uint64_t    path_ids[DP_MAX_PATHS];
@@ -1360,6 +1361,9 @@ xqc_dp_scheduler_get_path(void *scheduler, xqc_connection_t *conn,
         plan->fec_packets = (plan->total_planned > plan->target_k)
                           ? (uint16_t)(plan->total_planned - plan->target_k)
                           : 0;
+        /* if the target cannot be met, e.g. for lack of congestion window, protect the message anyway:
+         * without a number of repairs, the FEC code uses the code rate */
+        plan->use_fec = plan->fec_packets > 0 || !feasible;
 
 #ifdef DP_DECISION_LOG
         dp_log_plan_event(xqc_monotonic_timestamp(), plan, feasible, exact, est_loss);
@@ -1387,6 +1391,12 @@ xqc_dp_scheduler_get_path(void *scheduler, xqc_connection_t *conn,
                         (unsigned)msg_id, plan->path_ids[i], (int)plan->planned[i], cap[i], probs.p[i][0]);
             }
         }
+    }
+
+    /* datagrams are sent without FEC unless the scheduler asks for it: all messages do, except
+     * those that meet the target without repairs */
+    if (plan->use_fec) {
+        packet_out->po_flag |= XQC_POF_USE_FEC;
     }
 
     if (plan->dispatch_cursor < plan->total_planned) {

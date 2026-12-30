@@ -46,6 +46,11 @@ xqc_repair_spread_scheduler_get_path(void *scheduler, xqc_connection_t *conn, xq
 {
     xqc_repair_spread_scheduler_t *s = (xqc_repair_spread_scheduler_t *)scheduler;
 
+    /* datagrams are sent without FEC unless the scheduler asks for it */
+    if (packet_out->po_frame_types & XQC_FRAME_BIT_DATAGRAM) {
+        packet_out->po_flag |= XQC_POF_USE_FEC;
+    }
+
     if (!(packet_out->po_frame_types & XQC_FRAME_BIT_REPAIR_SYMBOL) || reinject) {
         return xqc_minrtt_scheduler_cb.xqc_scheduler_get_path(scheduler, conn, packet_out,
                                                               check_cwnd, reinject, cc_blocked);

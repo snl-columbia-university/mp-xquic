@@ -280,6 +280,7 @@ int main(int argc, char *argv[]) {
             .repairs_on_standby = get_env_or_default_int("APP_FEC_STANDBY", 0),
             .dynamic            = get_env_or_default_int("APP_FEC_DYNAMIC", 0),
             .min_frags          = get_env_or_default_int("APP_FEC_MIN_FRAGS", 0),
+            .protect_all        = get_env_or_default_int("APP_FEC_PROTECT_ALL", 1),
             .standby_paths      = get_env_or_default("APP_STANDBY_PATHS", "")
         }
     };
