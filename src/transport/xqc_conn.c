@@ -2085,6 +2085,10 @@ xqc_conn_schedule_packets(xqc_connection_t *conn,  xqc_list_head_t *head,
                  || packet_out->po_frame_types & XQC_FRAME_BIT_REPAIR_SYMBOL))
         {
             if (xqc_is_packet_fec_protected(conn, packet_out) == XQC_OK) {
+                /* repairs already protect it: do not also send a copy */
+                if (packet_out->po_frame_types & XQC_FRAME_BIT_DATAGRAM) {
+                    packet_out->po_flag |= XQC_POF_NOT_REINJECT;
+                }
                 xqc_process_fec_protected_packet(conn, packet_out);
                 /* if insert repair packet after current po, update next pointer; */
                 next = pos->next;
