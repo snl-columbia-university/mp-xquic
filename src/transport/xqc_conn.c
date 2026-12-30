@@ -2085,6 +2085,10 @@ xqc_conn_schedule_packets(xqc_connection_t *conn,  xqc_list_head_t *head,
                  || packet_out->po_frame_types & XQC_FRAME_BIT_REPAIR_SYMBOL))
         {
             if (xqc_is_packet_fec_protected(conn, packet_out) == XQC_OK) {
+                /* repairs already protect it: do not also send a copy */
+                if (packet_out->po_frame_types & XQC_FRAME_BIT_DATAGRAM) {
+                    packet_out->po_flag |= XQC_POF_NOT_REINJECT;
+                }
                 xqc_process_fec_protected_packet(conn, packet_out);
                 /* if insert repair packet after current po, update next pointer; */
                 next = pos->next;
@@ -2199,7 +2203,9 @@ xqc_on_packets_send_burst(xqc_connection_t *conn, xqc_path_ctx_t *path, ssize_t 
         packet_out = xqc_list_entry(pos, xqc_packet_out_t, po_list);
 
         xqc_conn_log_sent_packet(conn, packet_out, now);
-        xqc_log_event(conn->log, TRA_PACKET_SENT, conn, packet_out, path, now, (ssize_t)packet_out->po_used_size, 1);
+        xqc_bool_t has_pkt_num = xqc_has_packet_number(&packet_out->po_pkt);
+        ssize_t sent_size = has_pkt_num ? packet_out->po_enc_size : packet_out->po_used_size;
+        xqc_log_event(conn->log, TRA_PACKET_SENT, conn, packet_out, path, now, sent_size, has_pkt_num);
 
         if (xqc_has_packet_number(&packet_out->po_pkt)) {
             /* count packets with pkt_num in the send control */
